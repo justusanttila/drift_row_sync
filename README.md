@@ -65,6 +65,9 @@ design and its reasons are in the ChapterAI sync plan, "Proposed design".
 
 ## Limits
 
+- A row keeps its uid once it has synced: setting it again is refused.
+  Before that, the app may set its own (ChapterAI gives a new story the id
+  it chose).
 - A row stays in the scope it was first synced to: changing its owner
   column (moving a chapter to another story) is not supported.
 - A table only a newer build syncs is skipped by older builds; a change

@@ -82,6 +82,25 @@ void main() {
       expect(await a.value('SELECT count(*) FROM sync_outbox'), 5);
     });
 
+    test('a uid set again before the row synced makes it a new row', () async {
+      final a = await device('a');
+      final story = await a.insert('stories', {'title': 'Night'});
+      await a.update('stories', story, {'uid': 'chosen-by-the-app'});
+      await a.sync.push();
+      expect(log.length('chosen-by-the-app'), 1);
+
+      final b = await device('b');
+      await b.sync.sync(['chosen-by-the-app']);
+      expect(await b.uidOf('stories', 1), 'chosen-by-the-app');
+      expect(await b.rows('stories'), hasLength(1));
+
+      await expectLater(
+        a.update('stories', story, {'uid': 'another'}),
+        throwsA(anything),
+        reason: 'once synced, a row keeps its uid',
+      );
+    });
+
     test('rows there before sync was installed get uids', () async {
       final db = TestDatabase();
       addTearDown(db.close);
