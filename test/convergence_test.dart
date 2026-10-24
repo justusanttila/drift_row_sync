@@ -93,6 +93,11 @@ Future<void> _run(int seed) async {
             'DELETE FROM suggestions WHERE message_id = ?',
             [message],
           );
+          await device.db.customStatement(
+            'UPDATE branches SET root_message_id = NULL '
+            'WHERE root_message_id = ?',
+            [message],
+          );
           await device.delete('messages', message);
         }
       case 20 when random.nextInt(3) == 0:
@@ -101,6 +106,11 @@ Future<void> _run(int seed) async {
           await device.db.customStatement(
             'DELETE FROM suggestions WHERE message_id IN '
             '(SELECT id FROM messages WHERE chapter_id = ?)',
+            [chapter],
+          );
+          await device.db.customStatement(
+            'UPDATE branches SET root_message_id = NULL WHERE root_message_id '
+            'IN (SELECT id FROM messages WHERE chapter_id = ?)',
             [chapter],
           );
           await device.db.customStatement(
@@ -130,6 +140,9 @@ Future<void> _run(int seed) async {
           });
           if (await pick(device, 'messages') case final message?) {
             await device.update('messages', message, {'branch_id': branch});
+            await device.update('branches', branch, {
+              'root_message_id': message,
+            });
           }
         }
       case 26:

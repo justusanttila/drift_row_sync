@@ -47,9 +47,11 @@ design and its reasons are in the ChapterAI sync plan, "Proposed design".
   - A deleted row leaves a tombstone, and no later change brings it back.
     Rows it owns go with it, even ones another device added meanwhile, and
     other references to it are cleared.
-  - A change that refers to a row this device doesn't have yet (a prompt in
-    the library, pulled after the story) waits in `sync_parked` until it
-    arrives.
+  - A reference to a row this device doesn't have yet (a prompt in the
+    library, pulled after the story) leaves an optional column empty until
+    that row comes (`sync_refs`), so rows that refer to each other can't
+    wait on each other. A row whose owner or a required reference is
+    missing waits whole in `sync_parked`.
   - `onApplied` sees every row the round inserted, updated or deleted, with
     the device that made the change, for rules that look across rows (a
     continuation forked into a branch).

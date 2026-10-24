@@ -27,7 +27,7 @@ const schema = [
       'title TEXT NOT NULL, pacing INTEGER NOT NULL DEFAULT 3, '
       'active_branch_id INTEGER)',
   'CREATE TABLE branches (id INTEGER PRIMARY KEY AUTOINCREMENT, uid TEXT, '
-      'story_id INTEGER NOT NULL, name TEXT NOT NULL)',
+      'story_id INTEGER NOT NULL, name TEXT NOT NULL, root_message_id INTEGER)',
   'CREATE TABLE chapters (id INTEGER PRIMARY KEY AUTOINCREMENT, uid TEXT, '
       'story_id INTEGER NOT NULL, number INTEGER NOT NULL, '
       'summary TEXT NOT NULL)',
@@ -59,9 +59,9 @@ List<SyncedTable> registry({
   ),
   const SyncedTable(
     'branches',
-    columns: ['story_id', 'name'],
+    columns: ['story_id', 'name', 'root_message_id'],
     scope: RowScope.via('story_id'),
-    references: {'story_id': 'stories'},
+    references: {'story_id': 'stories', 'root_message_id': 'messages'},
   ),
   const SyncedTable(
     'chapters',

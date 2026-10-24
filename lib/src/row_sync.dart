@@ -70,6 +70,7 @@ class RowSync {
   onApplied;
 
   final Map<String, SyncedTable> _byName;
+  final _requiredColumns = <String, Set<String>>{};
   Future<void> _running = Future.value();
 
   static final _random = Random.secure();
@@ -143,11 +144,19 @@ class RowSync {
         for (final row in rows) {
           final uid = row.data[table.uid]! as String;
           final clocks = await _clocks(table.name, uid);
+          final waiting = {
+            for (final ref in await _select(
+              'SELECT col, target FROM sync_refs WHERE tbl = ? AND uid = ?',
+              [table.name, uid],
+            ))
+              ref.read<String>('col'): ref.read<String>('target'),
+          };
           changes.add(
             RowPut(table.name, uid, {
               for (final column in table.columns)
                 column: FieldChange(
-                  await _outgoing(table, column, row.data[column]),
+                  waiting[column] ??
+                      await _outgoing(table, column, row.data[column]),
                   clocks[column] ?? Hlc.zero(device),
                 ),
             }),
@@ -259,6 +268,8 @@ class RowSync {
           );
           await _setClock(name, uid, column, clock);
         }
+        // What was written here replaces a reference still waiting.
+        await _await(name, uid, const {}, columns);
         if (!known) await _remember(name, uid, scope);
         (batches[scope] ??= []).add(RowPut(name, uid, fields));
       }
@@ -425,6 +436,9 @@ class RowSync {
     _Applied applied,
   ) async {
     final incoming = <String, Object?>{};
+    // References whose row isn't here yet, by column: the column stays
+    // empty until it comes.
+    final waiting = <String, String>{};
     for (final MapEntry(key: column, value: field) in fields.entries) {
       if (!table.columns.contains(column)) continue;
       final target = table.references[column];
@@ -442,7 +456,15 @@ class RowSync {
       if (rows.isNotEmpty) {
         incoming[column] = rows.single.data['k'];
       } else if (await _buriedAt(target, value as String) == null) {
-        return false;
+        // A row can't be without its owner, nor a required reference; an
+        // optional one is filled in later, so two rows that refer to each
+        // other (a branch's first message, that message's branch) can't
+        // wait on each other for ever.
+        if (column == table.owner || await _required(table, column)) {
+          return false;
+        }
+        incoming[column] = null;
+        waiting[column] = value;
       } else if (column == table.owner) {
         // Its owner was deleted: the row goes with it.
         await _delete(table, uid, field.clock, scope, applied);
@@ -468,6 +490,7 @@ class RowSync {
         await _setClock(table.name, uid, column, field.clock);
       }
       await _remember(table.name, uid, scope);
+      await _await(table.name, uid, waiting, incoming.keys);
       applied.add(table, uid, AppliedKind.inserted, fields);
       return true;
     }
@@ -475,6 +498,7 @@ class RowSync {
     final row = existing.single.data;
     final clocks = await _clocks(table.name, uid);
     final changed = <String, Object?>{};
+    final taken = <String>[];
     for (final MapEntry(key: column, value: value) in incoming.entries) {
       final field = fields[column]!;
       final local = clocks[column];
@@ -491,6 +515,7 @@ class RowSync {
           }
         case FieldMerge.lastWriter:
           if (local != null && !(field.clock > local)) continue;
+          taken.add(column);
           if (current != value) changed[column] = value;
           await _setClock(table.name, uid, column, field.clock);
           if (!baseline &&
@@ -516,6 +541,7 @@ class RowSync {
     if (await _scopeOfSynced(table.name, uid) == null) {
       await _remember(table.name, uid, scope);
     }
+    await _await(table.name, uid, waiting, taken);
     if (changed.isEmpty) return true;
     await db.customStatement(
       'UPDATE ${q(table.name)} SET '
@@ -587,6 +613,79 @@ class RowSync {
     });
   }
 
+  /// Whether [column] of [table] can't be empty.
+  Future<bool> _required(SyncedTable table, String column) async {
+    final required = _requiredColumns[table.name] ??= {
+      for (final row in await _select('PRAGMA table_info(${q(table.name)})'))
+        if (row.data['notnull'] == 1) row.data['name']! as String,
+    };
+    return required.contains(column);
+  }
+
+  /// Notes the references of [columns] that wait for their row, and drops
+  /// any these columns' new values replace.
+  Future<void> _await(
+    String table,
+    String uid,
+    Map<String, String> waiting,
+    Iterable<String> columns,
+  ) async {
+    for (final column in columns) {
+      final target = waiting[column];
+      if (target == null) {
+        await db.customStatement(
+          'DELETE FROM sync_refs WHERE tbl = ? AND uid = ? AND col = ?',
+          [table, uid, column],
+        );
+      } else {
+        await db.customStatement(
+          'INSERT OR REPLACE INTO sync_refs (tbl, uid, col, target) '
+          'VALUES (?, ?, ?, ?)',
+          [table, uid, column, target],
+        );
+      }
+    }
+  }
+
+  /// Fills in the references whose rows have come, and lets go of those
+  /// whose rows were deleted. Returns whether any changed.
+  Future<bool> _resolveRefs(_Applied applied) async {
+    var progress = false;
+    for (final row in await _select(
+      'SELECT tbl, uid, col, target FROM sync_refs',
+    )) {
+      final tableName = row.read<String>('tbl');
+      final uid = row.read<String>('uid');
+      final column = row.read<String>('col');
+      final target = row.read<String>('target');
+      final table = _byName[tableName];
+      final other = _byName[table?.references[column]];
+      if (table == null || other == null) continue;
+      final keys = await _select(
+        'SELECT ${q(other.key)} AS k FROM ${q(other.name)} '
+        'WHERE ${q(other.uid)} = ?',
+        [target],
+      );
+      if (keys.isEmpty && await _buriedAt(other.name, target) == null) {
+        continue;
+      }
+      if (keys.isNotEmpty) {
+        await db.customStatement(
+          'UPDATE ${q(tableName)} SET ${q(column)} = ? '
+          'WHERE ${q(table.uid)} = ?',
+          [keys.single.data['k'], uid],
+        );
+        applied.tables.add(tableName);
+      }
+      await db.customStatement(
+        'DELETE FROM sync_refs WHERE tbl = ? AND uid = ? AND col = ?',
+        [tableName, uid, column],
+      );
+      progress = true;
+    }
+    return progress;
+  }
+
   Future<void> _park(String scope, RowChange change) => db.customStatement(
     'INSERT INTO sync_parked (scope, bytes) VALUES (?, ?)',
     [
@@ -621,6 +720,7 @@ class RowSync {
           progress = true;
         }
       }
+      if (await _resolveRefs(applied)) progress = true;
     }
   }
 
@@ -696,6 +796,10 @@ class RowSync {
     );
     await db.customStatement(
       'DELETE FROM sync_clocks WHERE tbl = ? AND uid = ?',
+      [table, uid],
+    );
+    await db.customStatement(
+      'DELETE FROM sync_refs WHERE tbl = ? AND uid = ?',
       [table, uid],
     );
   }

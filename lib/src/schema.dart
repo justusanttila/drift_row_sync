@@ -47,6 +47,10 @@ const bookkeeping = [
   // Each scope's position in its log.
   'CREATE TABLE IF NOT EXISTS sync_scopes ('
       'scope TEXT PRIMARY KEY, position INTEGER NOT NULL)',
+  // References to rows not here yet, held while the column stays empty.
+  'CREATE TABLE IF NOT EXISTS sync_refs ('
+      'tbl TEXT NOT NULL, uid TEXT NOT NULL, col TEXT NOT NULL, '
+      'target TEXT NOT NULL, PRIMARY KEY (tbl, uid, col)) WITHOUT ROWID',
   // Pulled changes that wait for a row they refer to.
   'CREATE TABLE IF NOT EXISTS sync_parked ('
       'seq INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, '
