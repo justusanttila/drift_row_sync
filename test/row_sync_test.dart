@@ -113,6 +113,7 @@ void main() {
       await a.insert('memories', {
         'id': 'mem-1',
         'story_id': ids.story,
+        'chapter_id': ids.chapter,
         'name': 'Ada',
       });
       await a.sync.push();
@@ -417,6 +418,58 @@ void main() {
         }
       },
     );
+  });
+
+  group('required references', () {
+    test('a row whose required reference came empty waits', () async {
+      final a = await device('a');
+      final b = await device('b');
+      final ids = await story(a);
+      // Written on a with a chapter that isn't there.
+      await a.insert('memories', {
+        'id': 'mem-1',
+        'story_id': ids.story,
+        'chapter_id': 999,
+        'name': 'Ada',
+      });
+      await a.sync.push();
+      await b.sync.sync([await a.uidOf('stories', ids.story)]);
+      expect(
+        await b.rows('chapters'),
+        hasLength(1),
+        reason: 'the rest went in',
+      );
+      expect(await b.rows('memories'), isEmpty);
+      expect(await b.value('SELECT count(*) FROM sync_parked'), 1);
+    });
+
+    test('a deleted row takes the rows that require it', () async {
+      final a = await device('a');
+      final b = await device('b');
+      final ids = await story(a);
+      await a.insert('memories', {
+        'id': 'mem-1',
+        'story_id': ids.story,
+        'chapter_id': ids.chapter,
+        'name': 'Ada',
+      });
+      final scope = await a.uidOf('stories', ids.story);
+      await settle([a, b], [scope]);
+      await a.delete('messages', ids.message);
+      await a.delete('memories', 'mem-1');
+      await a.delete('chapters', ids.chapter);
+      await a.sync.push();
+      await b.insert('memories', {
+        'id': 'mem-2',
+        'story_id': (await b.rows('stories')).single['id'],
+        'chapter_id': (await b.rows('chapters')).single['id'],
+        'name': 'Bo',
+      });
+      await settle([b, a], [scope]);
+      for (final device in [a, b]) {
+        expect(await device.rows('memories'), isEmpty);
+      }
+    });
   });
 
   group('the log', () {

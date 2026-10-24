@@ -45,8 +45,9 @@ design and its reasons are in the ChapterAI sync plan, "Proposed design".
     a variant. Only the device whose value lost is told, so the variant is
     made once.
   - A deleted row leaves a tombstone, and no later change brings it back.
-    Rows it owns go with it, even ones another device added meanwhile, and
-    other references to it are cleared.
+    Rows it owns or that require it (a NOT NULL reference) go with it, even
+    ones another device added meanwhile, and other references to it are
+    cleared.
   - A reference to a row this device doesn't have yet (a prompt in the
     library, pulled after the story) leaves an optional column empty until
     that row comes (`sync_refs`), so rows that refer to each other can't

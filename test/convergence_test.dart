@@ -117,6 +117,10 @@ Future<void> _run(int seed) async {
             'DELETE FROM messages WHERE chapter_id = ?',
             [chapter],
           );
+          await device.db.customStatement(
+            'DELETE FROM memories WHERE chapter_id = ?',
+            [chapter],
+          );
           await device.delete('chapters', chapter);
         }
       case 21 || 22:
@@ -156,10 +160,14 @@ Future<void> _run(int seed) async {
       case 27:
         await device.insert('prompts', {'name': 'p', 'content': 'c'});
       case 28:
-        if (await pick(device, 'stories') case final story?) {
+        if (await pick(device, 'chapters') case final chapter?) {
           await device.insert('memories', {
             'id': 'mem-${random.nextInt(1 << 32)}',
-            'story_id': story,
+            'story_id': await device.value(
+              'SELECT story_id FROM chapters WHERE id = ?',
+              [chapter],
+            ),
+            'chapter_id': chapter,
             'name': 'n',
           });
         }

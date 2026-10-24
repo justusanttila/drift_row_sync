@@ -40,7 +40,8 @@ const schema = [
       'uid TEXT, message_id INTEGER NOT NULL, text TEXT NOT NULL, '
       'is_used INTEGER NOT NULL DEFAULT 0)',
   'CREATE TABLE memories (id TEXT NOT NULL PRIMARY KEY, '
-      'story_id INTEGER NOT NULL, name TEXT NOT NULL)',
+      'story_id INTEGER NOT NULL, chapter_id INTEGER NOT NULL, '
+      'name TEXT NOT NULL)',
 ];
 
 List<SyncedTable> registry({
@@ -99,9 +100,9 @@ List<SyncedTable> registry({
     'memories',
     key: 'id',
     uid: 'id',
-    columns: ['story_id', 'name'],
+    columns: ['story_id', 'chapter_id', 'name'],
     scope: RowScope.via('story_id'),
-    references: {'story_id': 'stories'},
+    references: {'story_id': 'stories', 'chapter_id': 'chapters'},
   ),
 ];
 

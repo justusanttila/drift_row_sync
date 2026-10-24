@@ -444,6 +444,10 @@ class RowSync {
       final target = table.references[column];
       final value = field.value;
       if (target == null || value == null) {
+        // A required reference that came empty (its row was gone where it
+        // was written) can't go in: the row waits rather than failing the
+        // whole round.
+        if (target != null && await _required(table, column)) return false;
         incoming[column] = value;
         continue;
       }
@@ -465,8 +469,8 @@ class RowSync {
         }
         incoming[column] = null;
         waiting[column] = value;
-      } else if (column == table.owner) {
-        // Its owner was deleted: the row goes with it.
+      } else if (column == table.owner || await _required(table, column)) {
+        // A row it can't be without was deleted: it goes too.
         await _delete(table, uid, field.clock, scope, applied);
         return true;
       } else {
@@ -553,8 +557,8 @@ class RowSync {
     return true;
   }
 
-  /// Deletes a row another device deleted, and the rows it owns. References
-  /// to it from rows it doesn't own are cleared.
+  /// Deletes a row another device deleted, and the rows it owns or that
+  /// require it. Other references to it are cleared.
   Future<void> _delete(
     SyncedTable table,
     String uid,
@@ -579,7 +583,8 @@ class RowSync {
       for (final MapEntry(key: column, value: target)
           in other.references.entries) {
         if (target != table.name) continue;
-        if (column == other.owner) {
+        // A row that can't be without this one goes with it.
+        if (column == other.owner || await _required(other, column)) {
           for (final child in await _select(
             'SELECT ${q(other.uid)} AS u FROM ${q(other.name)} '
             'WHERE ${q(column)} = ?',
