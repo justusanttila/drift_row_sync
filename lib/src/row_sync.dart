@@ -1,0 +1,790 @@
+import 'dart:async';
+import 'dart:math';
+
+import 'package:drift/drift.dart';
+
+import 'batch.dart';
+import 'hlc.dart';
+import 'row_log.dart';
+import 'schema.dart';
+import 'synced_table.dart';
+
+/// A scope's rows as one batch, and the log position it covers.
+class RowBaseline {
+  const RowBaseline(this.bytes, this.position);
+
+  final Uint8List bytes;
+  final int position;
+}
+
+/// Syncs an app's tables with the account's other devices through [log].
+///
+/// Local writes are caught by triggers, whatever code makes them, and wait
+/// in an outbox. A round stamps them with field clocks, packs them into one
+/// batch per scope and sends them, then pulls each scope's new batches and
+/// applies them in one transaction: per field, the later change wins, a
+/// deleted row stays deleted, and rows go with the row that owns them.
+class RowSync {
+  RowSync(
+    this.db,
+    List<SyncedTable> tables, {
+    required this.device,
+    required this.log,
+    this.onApplied,
+  }) : tables = List.unmodifiable(tables),
+       _byName = {for (final table in tables) table.name: table} {
+    for (final (index, table) in tables.indexed) {
+      for (final MapEntry(key: column, value: target)
+          in table.references.entries) {
+        if (!_byName.containsKey(target)) {
+          throw ArgumentError(
+            '${table.name}.$column refers to $target, '
+            'which is not synced',
+          );
+        }
+        if (column == table.owner &&
+            !tables.take(index).any((other) => other.name == target)) {
+          throw ArgumentError(
+            '${table.name} must come after its owner '
+            '$target',
+          );
+        }
+      }
+      if (table.owner case final owner?
+          when !table.references.containsKey(owner)) {
+        throw ArgumentError('${table.name}.$owner must be a reference');
+      }
+    }
+  }
+
+  final GeneratedDatabase db;
+
+  /// Owners before the rows they own.
+  final List<SyncedTable> tables;
+  final String device;
+  final RowLog log;
+
+  /// Called after a round applied other devices' changes, inside its
+  /// transaction. Writes it makes sync like any local write.
+  final Future<void> Function(GeneratedDatabase db, List<AppliedChange>)?
+  onApplied;
+
+  final Map<String, SyncedTable> _byName;
+  Future<void> _running = Future.value();
+
+  static final _random = Random.secure();
+
+  /// Creates the bookkeeping tables and the triggers, and gives rows
+  /// without a uid one. Run it on every open, after the app's migrations,
+  /// so the triggers follow the registry.
+  Future<void> install() => db.transaction(() async {
+    for (final statement in bookkeeping) {
+      await db.customStatement(statement);
+    }
+    for (final table in tables) {
+      if (table.uid != table.key) {
+        await db.customStatement(
+          'UPDATE ${q(table.name)} SET ${q(table.uid)} = $sqlUuid '
+          'WHERE ${q(table.uid)} IS NULL',
+        );
+        await db.customStatement(
+          'CREATE UNIQUE INDEX IF NOT EXISTS '
+          '${q('sync_${table.name}_uid')} '
+          'ON ${q(table.name)} (${q(table.uid)})',
+        );
+      }
+      for (final statement in triggersFor(table)) {
+        await db.customStatement(statement);
+      }
+    }
+  });
+
+  /// A whole round: sends local changes, applies [scopes]' new batches,
+  /// and sends again what the conflict rules wrote.
+  Future<void> sync(Iterable<String> scopes) => _serial(() async {
+    await _stamp();
+    await _send();
+    for (final scope in scopes) {
+      await _pull(scope);
+    }
+    // What the conflict rules wrote, stamped by now or still waiting.
+    await _stamp();
+    await _send();
+  });
+
+  /// Sends local changes only.
+  Future<void> push() => _serial(() async {
+    await _stamp();
+    await _send();
+  });
+
+  /// The scopes this device holds rows of or has pulled.
+  Future<List<String>> scopes() async => [
+    for (final row in await _select(
+      'SELECT scope FROM sync_rows UNION SELECT scope FROM sync_scopes '
+      'ORDER BY scope',
+    ))
+      row.read<String>('scope'),
+  ];
+
+  /// [scope]'s rows and deletions as one batch, for a device to start from
+  /// instead of the whole log.
+  Future<RowBaseline> baseline(String scope) => _serial(
+    () => db.transaction(() async {
+      await _stamp();
+      final changes = <RowChange>[];
+      for (final table in tables) {
+        final rows = await _select(
+          'SELECT t.* FROM ${q(table.name)} t JOIN sync_rows r '
+          "ON r.tbl = '${table.name}' AND r.uid = t.${q(table.uid)} "
+          'WHERE r.scope = ?',
+          [scope],
+        );
+        for (final row in rows) {
+          final uid = row.data[table.uid]! as String;
+          final clocks = await _clocks(table.name, uid);
+          changes.add(
+            RowPut(table.name, uid, {
+              for (final column in table.columns)
+                column: FieldChange(
+                  await _outgoing(table, column, row.data[column]),
+                  clocks[column] ?? Hlc.zero(device),
+                ),
+            }),
+          );
+        }
+      }
+      for (final row in await _select(
+        'SELECT tbl, uid, hlc FROM sync_tombstones WHERE scope = ?',
+        [scope],
+      )) {
+        changes.add(
+          RowDelete(
+            row.read<String>('tbl'),
+            row.read<String>('uid'),
+            Hlc.parse(row.read<String>('hlc')),
+          ),
+        );
+      }
+      return RowBaseline(
+        RowBatch(
+          id: _newId(),
+          scope: scope,
+          device: device,
+          changes: changes,
+          baseline: true,
+        ).encode(),
+        await _position(scope),
+      );
+    }),
+  );
+
+  /// Takes [scope] from a baseline, then from its log after [position].
+  Future<void> startFrom(String scope, Uint8List bytes, int position) =>
+      _serial(() async {
+        final batch = RowBatch.decode(bytes);
+        await _apply(scope, [batch], position);
+      });
+
+  Future<T> _serial<T>(Future<T> Function() work) {
+    final result = _running.then((_) => work());
+    _running = result.then((_) {}, onError: (_) {});
+    return result;
+  }
+
+  /// Turns the outbox into stamped batches, one per scope. Returns whether
+  /// there was anything.
+  Future<bool> _stamp() => db.transaction(() async {
+    final outbox = await _select(
+      'SELECT seq, tbl, uid, op, cols, at FROM sync_outbox ORDER BY seq',
+    );
+    if (outbox.isEmpty) return false;
+    var clock = await _clock();
+    final pending = <(String, String), _Pending>{};
+    for (final row in outbox) {
+      final table = row.read<String>('tbl');
+      final uid = row.readNullable<String>('uid');
+      if (uid == null || !_byName.containsKey(table)) continue;
+      final entry = pending.putIfAbsent((table, uid), _Pending.new);
+      entry
+        ..seqs.add(row.read<int>('seq'))
+        ..at = max(entry.at, row.read<int>('at'));
+      final cols = row.read<String>('cols');
+      if (row.read<String>('op') == 'delete') {
+        entry
+          ..deleted = true
+          ..columns.clear();
+      } else if (entry.deleted || cols == '*') {
+        entry
+          ..deleted = false
+          ..whole = true;
+      } else {
+        entry.columns.addAll(cols.split(',').where((c) => c.isNotEmpty));
+      }
+    }
+
+    final batches = <String, List<RowChange>>{};
+    final kept = <int>{};
+    for (final table in tables) {
+      for (final MapEntry(key: (name, uid), value: entry) in pending.entries) {
+        if (name != table.name || entry.deleted) continue;
+        final rows = await _select(
+          'SELECT * FROM ${q(name)} WHERE ${q(table.uid)} = ?',
+          [uid],
+        );
+        if (rows.isEmpty) continue;
+        final row = rows.single.data;
+        final scope = await _scopeOf(table, uid, row);
+        if (scope == null) {
+          // Its owner isn't synced: it waits for it.
+          kept.addAll(entry.seqs);
+          continue;
+        }
+        final known = await _scopeOfSynced(name, uid) != null;
+        final columns = entry.whole || !known
+            ? table.columns
+            : [
+                for (final column in table.columns)
+                  if (entry.columns.contains(column)) column,
+              ];
+        if (columns.isEmpty) continue;
+        clock = clock.stamp(entry.at);
+        final previous = await _clocks(name, uid);
+        final fields = <String, FieldChange>{};
+        for (final column in columns) {
+          fields[column] = FieldChange(
+            await _outgoing(table, column, row[column]),
+            clock,
+            previous[column],
+          );
+          await _setClock(name, uid, column, clock);
+        }
+        if (!known) await _remember(name, uid, scope);
+        (batches[scope] ??= []).add(RowPut(name, uid, fields));
+      }
+    }
+    for (final table in tables.reversed) {
+      for (final MapEntry(key: (name, uid), value: entry) in pending.entries) {
+        if (name != table.name || !entry.deleted) continue;
+        final scope = await _scopeOfSynced(name, uid);
+        if (scope == null) continue;
+        clock = clock.stamp(entry.at);
+        await _bury(name, uid, scope, clock);
+        (batches[scope] ??= []).add(RowDelete(name, uid, clock));
+      }
+    }
+
+    for (final MapEntry(key: scope, value: changes) in batches.entries) {
+      final id = _newId();
+      await db.customStatement(
+        'INSERT INTO sync_pending (id, scope, bytes) VALUES (?, ?, ?)',
+        [
+          id,
+          scope,
+          RowBatch(
+            id: id,
+            scope: scope,
+            device: device,
+            changes: changes,
+          ).encode(),
+        ],
+      );
+    }
+    final done = [
+      for (final row in outbox)
+        if (!kept.contains(row.read<int>('seq'))) row.read<int>('seq'),
+    ];
+    for (var i = 0; i < done.length; i += 500) {
+      final part = done.skip(i).take(500).toList();
+      await db.customStatement(
+        'DELETE FROM sync_outbox WHERE seq IN '
+        '(${List.filled(part.length, '?').join(', ')})',
+        part,
+      );
+    }
+    await _saveClock(clock);
+    return batches.isNotEmpty;
+  });
+
+  /// Sends the stamped batches in order. One the log already has keeps its
+  /// place.
+  Future<void> _send() async {
+    for (final row in await _select(
+      'SELECT seq, id, scope, bytes FROM sync_pending ORDER BY seq',
+    )) {
+      await log.commit(
+        row.read<String>('scope'),
+        row.read<String>('id'),
+        row.read<Uint8List>('bytes'),
+      );
+      await db.customStatement('DELETE FROM sync_pending WHERE seq = ?', [
+        row.read<int>('seq'),
+      ]);
+    }
+  }
+
+  Future<void> _pull(String scope) async {
+    final logged = await log.after(scope, await _position(scope));
+    if (logged.isEmpty) return;
+    // Every batch is read before any is applied, so one this build can't
+    // read leaves the scope as it was.
+    final batches = [for (final entry in logged) RowBatch.decode(entry.bytes)];
+    await _apply(scope, batches, logged.last.position);
+  }
+
+  Future<void> _apply(
+    String scope,
+    List<RowBatch> batches,
+    int position,
+  ) async {
+    final applied = _Applied();
+    await db.transaction(() async {
+      await _stamp();
+      await db.customStatement(
+        'INSERT OR IGNORE INTO sync_applying (one) VALUES (1)',
+      );
+      var clock = await _clock();
+      for (final batch in batches) {
+        for (final change in batch.changes) {
+          clock = switch (change) {
+            RowPut(:final fields) => fields.values.fold(
+              clock,
+              (clock, field) => clock.observe(field.clock),
+            ),
+            RowDelete(clock: final deleted) => clock.observe(deleted),
+          };
+          if (!await _applyChange(scope, change, batch.baseline, applied)) {
+            await _park(scope, change);
+          }
+        }
+      }
+      await _retryParked(applied);
+      await _saveClock(clock);
+      await db.customStatement(
+        'INSERT INTO sync_scopes (scope, position) VALUES (?, ?) '
+        'ON CONFLICT (scope) DO UPDATE SET '
+        'position = max(position, excluded.position)',
+        [scope, position],
+      );
+      await db.customStatement('DELETE FROM sync_applying');
+      for (final (table, uid, column) in applied.reassert) {
+        await db.customStatement(
+          'INSERT INTO sync_outbox (tbl, uid, op, cols, at) '
+          "VALUES (?, ?, 'put', ?, $sqlNow)",
+          [table, uid, '$column,'],
+        );
+      }
+
+      for (final (table, conflict) in applied.conflicts) {
+        // A row deleted later in the same round has nothing to keep.
+        final rows = await _select(
+          'SELECT 1 FROM ${q(table.name)} WHERE ${q(table.uid)} = ?',
+          [conflict.uid],
+        );
+        if (rows.isNotEmpty) await table.onConflict?.call(db, conflict);
+      }
+      if (applied.changes.isNotEmpty) {
+        await onApplied?.call(db, applied.changes);
+      }
+    });
+    if (applied.tables.isNotEmpty) {
+      db.notifyUpdates({for (final name in applied.tables) TableUpdate(name)});
+    }
+  }
+
+  /// Applies one change from another device, or returns false when it has
+  /// to wait for a row it refers to.
+  Future<bool> _applyChange(
+    String scope,
+    RowChange change,
+    bool baseline,
+    _Applied applied,
+  ) async {
+    final table = _byName[change.table];
+    // A table a newer build added: this build has nowhere to put it.
+    if (table == null) return true;
+    final buried = await _buriedAt(table.name, change.uid);
+    switch (change) {
+      case RowDelete(:final clock):
+        if (buried == null || clock > buried) {
+          await _delete(table, change.uid, clock, scope, applied);
+        }
+        return true;
+      case RowPut(:final fields):
+        if (buried != null) return true;
+        return _put(table, change.uid, fields, scope, baseline, applied);
+    }
+  }
+
+  Future<bool> _put(
+    SyncedTable table,
+    String uid,
+    Map<String, FieldChange> fields,
+    String scope,
+    bool baseline,
+    _Applied applied,
+  ) async {
+    final incoming = <String, Object?>{};
+    for (final MapEntry(key: column, value: field) in fields.entries) {
+      if (!table.columns.contains(column)) continue;
+      final target = table.references[column];
+      final value = field.value;
+      if (target == null || value == null) {
+        incoming[column] = value;
+        continue;
+      }
+      final other = _byName[target]!;
+      final rows = await _select(
+        'SELECT ${q(other.key)} AS k FROM ${q(target)} '
+        'WHERE ${q(other.uid)} = ?',
+        [value],
+      );
+      if (rows.isNotEmpty) {
+        incoming[column] = rows.single.data['k'];
+      } else if (await _buriedAt(target, value as String) == null) {
+        return false;
+      } else if (column == table.owner) {
+        // Its owner was deleted: the row goes with it.
+        await _delete(table, uid, field.clock, scope, applied);
+        return true;
+      } else {
+        incoming[column] = null;
+      }
+    }
+
+    final existing = await _select(
+      'SELECT * FROM ${q(table.name)} WHERE ${q(table.uid)} = ?',
+      [uid],
+    );
+    if (existing.isEmpty) {
+      if (!table.columns.every(incoming.containsKey)) return false;
+      final columns = [table.uid, ...table.columns];
+      await db.customStatement(
+        'INSERT INTO ${q(table.name)} (${columns.map(q).join(', ')}) '
+        'VALUES (${List.filled(columns.length, '?').join(', ')})',
+        [uid, for (final column in table.columns) incoming[column]],
+      );
+      for (final MapEntry(key: column, value: field) in fields.entries) {
+        await _setClock(table.name, uid, column, field.clock);
+      }
+      await _remember(table.name, uid, scope);
+      applied.add(table, uid, AppliedKind.inserted, fields);
+      return true;
+    }
+
+    final row = existing.single.data;
+    final clocks = await _clocks(table.name, uid);
+    final changed = <String, Object?>{};
+    for (final MapEntry(key: column, value: value) in incoming.entries) {
+      final field = fields[column]!;
+      final local = clocks[column];
+      final current = row[column];
+      switch (table.mergeOf(column)) {
+        case FieldMerge.trueWins:
+          if (_isTrue(value) && !_isTrue(current)) changed[column] = value;
+          if (!_isTrue(value) && _isTrue(current)) {
+            // The other device unset it: set it there again.
+            applied.reassert.add((table.name, uid, column));
+          }
+          if (local == null || field.clock > local) {
+            await _setClock(table.name, uid, column, field.clock);
+          }
+        case FieldMerge.lastWriter:
+          if (local != null && !(field.clock > local)) continue;
+          if (current != value) changed[column] = value;
+          await _setClock(table.name, uid, column, field.clock);
+          if (!baseline &&
+              local != null &&
+              local.device == device &&
+              field.previous != local &&
+              current != value) {
+            applied.conflicts.add((
+              table,
+              RowConflict(
+                table: table.name,
+                uid: uid,
+                key: row[table.key]! as Object,
+                column: column,
+                lost: current,
+                kept: value,
+                keptBy: field.clock.device,
+              ),
+            ));
+          }
+      }
+    }
+    if (await _scopeOfSynced(table.name, uid) == null) {
+      await _remember(table.name, uid, scope);
+    }
+    if (changed.isEmpty) return true;
+    await db.customStatement(
+      'UPDATE ${q(table.name)} SET '
+      '${changed.keys.map((column) => '${q(column)} = ?').join(', ')} '
+      'WHERE ${q(table.uid)} = ?',
+      [...changed.values, uid],
+    );
+    applied.add(table, uid, AppliedKind.updated, fields);
+    return true;
+  }
+
+  /// Deletes a row another device deleted, and the rows it owns. References
+  /// to it from rows it doesn't own are cleared.
+  Future<void> _delete(
+    SyncedTable table,
+    String uid,
+    Hlc clock,
+    String scope,
+    _Applied applied,
+  ) async {
+    final rows = await _select(
+      'SELECT ${q(table.key)} AS k FROM ${q(table.name)} '
+      'WHERE ${q(table.uid)} = ?',
+      [uid],
+    );
+    await _bury(
+      table.name,
+      uid,
+      await _scopeOfSynced(table.name, uid) ?? scope,
+      clock,
+    );
+    if (rows.isEmpty) return;
+    final key = rows.single.data['k'];
+    for (final other in tables) {
+      for (final MapEntry(key: column, value: target)
+          in other.references.entries) {
+        if (target != table.name) continue;
+        if (column == other.owner) {
+          for (final child in await _select(
+            'SELECT ${q(other.uid)} AS u FROM ${q(other.name)} '
+            'WHERE ${q(column)} = ?',
+            [key],
+          )) {
+            final childUid = child.data['u'];
+            if (childUid is String) {
+              await _delete(other, childUid, clock, scope, applied);
+            }
+          }
+          await db.customStatement(
+            'DELETE FROM ${q(other.name)} WHERE ${q(column)} = ?',
+            [key],
+          );
+        } else {
+          await db.customStatement(
+            'UPDATE ${q(other.name)} SET ${q(column)} = NULL '
+            'WHERE ${q(column)} = ?',
+            [key],
+          );
+          applied.tables.add(other.name);
+        }
+      }
+    }
+    await db.customStatement(
+      'DELETE FROM ${q(table.name)} WHERE ${q(table.uid)} = ?',
+      [uid],
+    );
+    applied.add(table, uid, AppliedKind.deleted, {
+      '': FieldChange(null, clock),
+    });
+  }
+
+  Future<void> _park(String scope, RowChange change) => db.customStatement(
+    'INSERT INTO sync_parked (scope, bytes) VALUES (?, ?)',
+    [
+      scope,
+      RowBatch(
+        id: _newId(),
+        scope: scope,
+        device: device,
+        changes: [change],
+      ).encode(),
+    ],
+  );
+
+  /// Tries the waiting changes again, for as long as one more goes in.
+  Future<void> _retryParked(_Applied applied) async {
+    var progress = true;
+    while (progress) {
+      progress = false;
+      for (final row in await _select(
+        'SELECT seq, scope, bytes FROM sync_parked ORDER BY seq',
+      )) {
+        final batch = RowBatch.decode(row.read<Uint8List>('bytes'));
+        if (await _applyChange(
+          row.read<String>('scope'),
+          batch.changes.single,
+          false,
+          applied,
+        )) {
+          await db.customStatement('DELETE FROM sync_parked WHERE seq = ?', [
+            row.read<int>('seq'),
+          ]);
+          progress = true;
+        }
+      }
+    }
+  }
+
+  /// Which log [table]'s row goes to, or null while its owner hasn't
+  /// synced.
+  Future<String?> _scopeOf(
+    SyncedTable table,
+    String uid,
+    Map<String, Object?> row,
+  ) async {
+    switch (table.scope) {
+      case OwnScope():
+        return uid;
+      case FixedScope(:final name):
+        return name;
+      case ViaScope(:final column):
+        final owner = await _outgoing(table, column, row[column]);
+        if (owner is! String) return null;
+        return _scopeOfSynced(table.references[column]!, owner);
+    }
+  }
+
+  /// [value] of [column] as it travels: a reference as the uid of the row
+  /// it refers to.
+  Future<Object?> _outgoing(
+    SyncedTable table,
+    String column,
+    Object? value,
+  ) async {
+    final target = table.references[column];
+    if (target == null || value == null) return value;
+    final other = _byName[target]!;
+    final rows = await _select(
+      'SELECT ${q(other.uid)} AS u FROM ${q(target)} '
+      'WHERE ${q(other.key)} = ?',
+      [value],
+    );
+    return rows.isEmpty ? null : rows.single.data['u'];
+  }
+
+  Future<String?> _scopeOfSynced(String table, String uid) async {
+    final rows = await _select(
+      'SELECT scope FROM sync_rows WHERE tbl = ? AND uid = ?',
+      [table, uid],
+    );
+    return rows.isEmpty ? null : rows.single.read<String>('scope');
+  }
+
+  Future<void> _remember(String table, String uid, String scope) =>
+      db.customStatement(
+        'INSERT OR REPLACE INTO sync_rows (tbl, uid, scope) VALUES (?, ?, ?)',
+        [table, uid, scope],
+      );
+
+  Future<Hlc?> _buriedAt(String table, String uid) async {
+    final rows = await _select(
+      'SELECT hlc FROM sync_tombstones WHERE tbl = ? AND uid = ?',
+      [table, uid],
+    );
+    return rows.isEmpty ? null : Hlc.parse(rows.single.read<String>('hlc'));
+  }
+
+  /// Marks the row deleted for good, and forgets its clocks.
+  Future<void> _bury(String table, String uid, String scope, Hlc clock) async {
+    await db.customStatement(
+      'INSERT OR REPLACE INTO sync_tombstones (tbl, uid, scope, hlc) '
+      'VALUES (?, ?, ?, ?)',
+      [table, uid, scope, '$clock'],
+    );
+    await db.customStatement(
+      'DELETE FROM sync_rows WHERE tbl = ? AND uid = ?',
+      [table, uid],
+    );
+    await db.customStatement(
+      'DELETE FROM sync_clocks WHERE tbl = ? AND uid = ?',
+      [table, uid],
+    );
+  }
+
+  Future<Map<String, Hlc>> _clocks(String table, String uid) async => {
+    for (final row in await _select(
+      'SELECT col, hlc FROM sync_clocks WHERE tbl = ? AND uid = ?',
+      [table, uid],
+    ))
+      row.read<String>('col'): Hlc.parse(row.read<String>('hlc')),
+  };
+
+  Future<void> _setClock(String table, String uid, String column, Hlc clock) =>
+      db.customStatement(
+        'INSERT OR REPLACE INTO sync_clocks (tbl, uid, col, hlc) '
+        'VALUES (?, ?, ?, ?)',
+        [table, uid, column, '$clock'],
+      );
+
+  Future<Hlc> _clock() async {
+    final rows = await _select(
+      "SELECT value FROM sync_meta WHERE key = 'clock'",
+    );
+    if (rows.isEmpty) return Hlc.zero(device);
+    final saved = Hlc.parse(rows.single.read<String>('value'));
+    return Hlc(saved.wall, saved.counter, device);
+  }
+
+  Future<void> _saveClock(Hlc clock) => db.customStatement(
+    "INSERT OR REPLACE INTO sync_meta (key, value) VALUES ('clock', ?)",
+    ['$clock'],
+  );
+
+  Future<int> _position(String scope) async {
+    final rows = await _select(
+      'SELECT position FROM sync_scopes WHERE scope = ?',
+      [scope],
+    );
+    return rows.isEmpty ? 0 : rows.single.read<int>('position');
+  }
+
+  Future<List<QueryRow>> _select(String sql, [List<Object?> args = const []]) =>
+      db
+          .customSelect(
+            sql,
+            variables: [for (final arg in args) Variable<Object>(arg)],
+          )
+          .get();
+
+  static bool _isTrue(Object? value) =>
+      value != null && value != 0 && value != false && value != '';
+
+  static String _newId() {
+    final bytes = List.generate(16, (_) => _random.nextInt(256));
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    final hex = bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+    return '${hex.substring(0, 8)}-${hex.substring(8, 12)}-'
+        '${hex.substring(12, 16)}-${hex.substring(16, 20)}-${hex.substring(20)}';
+  }
+}
+
+/// One row's writes waiting in the outbox.
+class _Pending {
+  final seqs = <int>[];
+  final columns = <String>{};
+  int at = 0;
+  bool whole = false;
+  bool deleted = false;
+}
+
+/// What applying pulled batches did.
+class _Applied {
+  final changes = <AppliedChange>[];
+  final conflicts = <(SyncedTable, RowConflict)>[];
+  final tables = <String>{};
+
+  /// Fields to send again, as a value that stays.
+  final reassert = <(String, String, String)>{};
+
+  void add(
+    SyncedTable table,
+    String uid,
+    AppliedKind kind,
+    Map<String, FieldChange> fields,
+  ) {
+    tables.add(table.name);
+    changes.add(
+      AppliedChange(table.name, uid, kind, fields.values.first.clock.device),
+    );
+  }
+}

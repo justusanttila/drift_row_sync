@@ -1,4 +1,103 @@
 # drift_row_sync
 
 Row-level sync for Drift databases, for Anttila.dev apps whose data is
-tables.
+tables (ChapterAI first). Every synced row gets an id that is the same on
+every device, SQLite triggers record each local write, and a round sends
+the changes as batches to a log the account's devices share and applies
+theirs. It is plain Dart on `drift`, without Flutter or code generation.
+
+It knows nothing of keys or servers. The app hands it a `RowLog`; in
+ChapterAI that log seals each batch with the story's key and keeps it in
+`encrypted_sync`'s change log, so the server only orders ciphertext. The
+design and its reasons are in the ChapterAI sync plan, "Proposed design".
+
+## How it works
+
+- **The registry.** The app lists its synced tables as `SyncedTable`s,
+  owners before the rows they own: each table's synced columns, the columns
+  that refer to other synced rows, which log its rows go to
+  (`RowScope.own()` for a story, `RowScope.via('story_id')` for its rows,
+  `RowScope.fixed('library')` for what isn't inside a story), and how its
+  fields merge. Columns left out stay on the device.
+- **Row ids.** Each table has a text `uid` column, which the app adds in a
+  Drift migration. `RowSync.install()`, run on every open, fills it with a
+  UUIDv7 on insert and for older rows. Local integer keys and foreign keys
+  stay as they are: references travel as the other row's uid and are
+  turned back into local keys on arrival. A table keyed by a text uuid
+  already names that key as its uid.
+- **Capture.** Triggers on each table write `(table, uid, op, changed
+  columns)` into `sync_outbox` in the same transaction as the write, so
+  every code path is caught. While pulled changes are written, the triggers
+  are off, so nothing echoes back.
+- **Stamping.** A round first turns the outbox into batches: ten edits to
+  one row become one change, each changed field gets a hybrid logical clock
+  reading (`Hlc`: wall time of the edit, a counter, the device), and one
+  batch per scope waits in `sync_pending` until the log has it. A batch keeps
+  its id through retries, so a lost reply doesn't commit it twice.
+- **Applying.** A scope's new batches are all decoded before any is
+  applied (a newer format stops that scope with nothing changed), then
+  applied in one transaction with the scope's position in its log.
+  - A field takes the change with the later clock (`FieldMerge.lastWriter`),
+    or stays set once either device set it (`FieldMerge.trueWins`).
+  - Each field change carries the clock of the value it replaced. When this
+    device's value loses to a change made without seeing it, the table's
+    `onConflict` gets the lost value; ChapterAI keeps a lost message text as
+    a variant. Only the device whose value lost is told, so the variant is
+    made once.
+  - A deleted row leaves a tombstone, and no later change brings it back.
+    Rows it owns go with it, even ones another device added meanwhile, and
+    other references to it are cleared.
+  - A change that refers to a row this device doesn't have yet (a prompt in
+    the library, pulled after the story) waits in `sync_parked` until it
+    arrives.
+  - `onApplied` sees every row the round inserted, updated or deleted, with
+    the device that made the change, for rules that look across rows (a
+    continuation forked into a branch).
+
+  What the hooks write is captured like any local write and sent at the end
+  of the round. Drift's streams hear about the changed tables.
+- **Baselines.** `baseline(scope)` packs a scope's rows, clocks and
+  tombstones into one batch, so the log can be trimmed and a new device can
+  `startFrom` it and the batches after.
+
+## Limits
+
+- A row stays in the scope it was first synced to: changing its owner
+  column (moving a chapter to another story) is not supported.
+- A table only a newer build syncs is skipped by older builds; a change
+  the batch format can't carry needs a new `rowBatchFormat`.
+
+## Using it
+
+```yaml
+dependencies:
+  drift_row_sync:
+    path: ../packages/drift_row_sync
+```
+
+```dart
+final sync = RowSync(
+  db,
+  [
+    const SyncedTable('stories', columns: ['title'], scope: RowScope.own()),
+    const SyncedTable(
+      'chapters',
+      columns: ['story_id', 'summary'],
+      scope: RowScope.via('story_id'),
+      references: {'story_id': 'stories'},
+    ),
+  ],
+  device: deviceId,
+  log: sealedLog,
+);
+await sync.install();
+await sync.sync(storyUids);
+```
+
+`lib/testing/memory_row_log.dart` is an in-memory log for apps' tests.
+
+## Tests
+
+`dart test` runs them on in-memory SQLite. `test/convergence_test.dart`
+lets three devices write, delete, go offline, lose replies and sync in
+random order, then checks that all of them end with the same rows.

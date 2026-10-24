@@ -1,0 +1,550 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:archive/archive.dart';
+
+import 'package:drift/drift.dart' show TableUpdate, TableUpdateQuery;
+import 'package:drift_row_sync/drift_row_sync.dart';
+import 'package:drift_row_sync/testing/memory_row_log.dart';
+import 'package:test/test.dart';
+
+import 'support/devices.dart';
+
+void main() {
+  late MemoryRowLog log;
+  final open = <Device>[];
+
+  setUp(() => log = MemoryRowLog());
+  tearDown(() async {
+    for (final device in open) {
+      await device.close();
+    }
+    open.clear();
+  });
+
+  Future<Device> device(
+    String name, {
+    RowLog? through,
+    Future<void> Function(Device device, RowConflict conflict)?
+    onMessageConflict,
+  }) async {
+    final device = await Device.open(
+      name,
+      through ?? log,
+      onMessageConflict: onMessageConflict,
+    );
+    open.add(device);
+    return device;
+  }
+
+  /// A story with one chapter and one message on [device].
+  Future<({int story, int chapter, int message})> story(Device device) async {
+    final story = await device.insert('stories', {'title': 'Night'});
+    final chapter = await device.insert('chapters', {
+      'story_id': story,
+      'number': 1,
+      'summary': '',
+    });
+    final message = await device.insert('messages', {
+      'chapter_id': chapter,
+      'content': 'Once',
+      'order': 1.0,
+    });
+    return (story: story, chapter: chapter, message: message);
+  }
+
+  Future<List<String>> scopesOf(Device device) => device.sync.scopes();
+
+  /// Every device syncs every scope it knows of, twice over.
+  Future<void> settle(List<Device> devices, List<String> scopes) async {
+    for (var round = 0; round < 2; round++) {
+      for (final device in devices) {
+        await device.sync.sync(scopes);
+      }
+    }
+  }
+
+  group('capture', () {
+    test('a new row gets a uid, and writes wait in the outbox', () async {
+      final a = await device('a');
+      final ids = await story(a);
+      expect(await a.uidOf('stories', ids.story), matches(_uuidV7));
+      expect(await a.value('SELECT count(*) FROM sync_outbox'), 3);
+
+      await a.update('stories', ids.story, {'active_branch_id': 4});
+      expect(
+        await a.value('SELECT count(*) FROM sync_outbox'),
+        3,
+        reason: 'the active branch stays on the device',
+      );
+      await a.update('stories', ids.story, {'title': 'Day'});
+      await a.delete('messages', ids.message);
+      expect(await a.value('SELECT count(*) FROM sync_outbox'), 5);
+    });
+
+    test('rows there before sync was installed get uids', () async {
+      final db = TestDatabase();
+      addTearDown(db.close);
+      for (final statement in schema) {
+        await db.customStatement(statement);
+      }
+      await db.customStatement("INSERT INTO stories (title) VALUES ('Old')");
+      await RowSync(db, registry(), device: 'a', log: log).install();
+      final uid = await db.customSelect('SELECT uid FROM stories').getSingle();
+      expect(uid.read<String>('uid'), matches(_uuidV7));
+    });
+
+    test('a row made and deleted between rounds never leaves', () async {
+      final a = await device('a');
+      final ids = await story(a);
+      await a.delete('messages', ids.message);
+      await a.sync.push();
+      final b = await device('b');
+      await b.sync.sync(await scopesOf(a));
+      expect(await b.rows('messages'), isEmpty);
+      expect(await b.rows('chapters'), hasLength(1));
+    });
+  });
+
+  group('two devices', () {
+    test('a story written on one shows on the other', () async {
+      final a = await device('a');
+      final ids = await story(a);
+      await a.insert('memories', {
+        'id': 'mem-1',
+        'story_id': ids.story,
+        'name': 'Ada',
+      });
+      await a.sync.push();
+      final storyUid = await a.uidOf('stories', ids.story);
+      expect(log.length(storyUid), 1, reason: 'one batch for the story');
+
+      final b = await device('b');
+      await b.sync.sync([storyUid]);
+      expect(await b.snapshot(), await a.snapshot());
+      expect(
+        await b.value('SELECT count(*) FROM sync_outbox'),
+        0,
+        reason: 'what was pulled is not sent back',
+      );
+      expect(b.applied.map((c) => (c.table, c.kind, c.device)), [
+        ('stories', AppliedKind.inserted, 'a'),
+        ('chapters', AppliedKind.inserted, 'a'),
+        ('messages', AppliedKind.inserted, 'a'),
+        ('memories', AppliedKind.inserted, 'a'),
+      ]);
+      final chapter = await b.idOf('chapters', await a.uidOf('chapters', 1));
+      final message = (await b.rows('messages')).single;
+      expect(message['chapter_id'], chapter, reason: 'keys are local');
+      expect(message['order'], 1.0);
+    });
+
+    test('each device changing a different field keeps both', () async {
+      final a = await device('a');
+      final b = await device('b');
+      final ids = await story(a);
+      final scope = await a.uidOf('stories', ids.story);
+      await settle([a, b], [scope]);
+
+      await a.update('stories', ids.story, {'title': 'Dawn'});
+      final onB = (await b.idOf('stories', scope))!;
+      await b.update('stories', onB, {'pacing': 5});
+      await settle([a, b], [scope]);
+      for (final device in [a, b]) {
+        final row = (await device.rows('stories')).single;
+        expect((row['title'], row['pacing']), ('Dawn', 5));
+      }
+      expect([...a.conflicts, ...b.conflicts], isEmpty);
+    });
+
+    test('an edit made after seeing another is no conflict', () async {
+      final a = await device('a');
+      final b = await device('b');
+      final ids = await story(a);
+      final scope = await a.uidOf('stories', ids.story);
+      await settle([a, b], [scope]);
+      await a.update('messages', ids.message, {'content': 'Twice'});
+      await settle([a, b], [scope]);
+      await b.update('messages', ids.message, {'content': 'Thrice'});
+      await settle([a, b], [scope]);
+      expect((await a.rows('messages')).single['content'], 'Thrice');
+      expect([...a.conflicts, ...b.conflicts], isEmpty);
+    });
+
+    test('a concurrent edit that loses is handed to the app once', () async {
+      Future<void> keepAsVariant(Device device, RowConflict conflict) async {
+        final message = (await device.rows(
+          'messages',
+          'id = ${conflict.key}',
+        )).single;
+        await device.insert('messages', {
+          'chapter_id': message['chapter_id'],
+          'content': conflict.lost,
+          'order': message['order'],
+          'variant_index': 1,
+        });
+      }
+
+      final a = await device('a', onMessageConflict: keepAsVariant);
+      final b = await device('b', onMessageConflict: keepAsVariant);
+      final ids = await story(a);
+      final scope = await a.uidOf('stories', ids.story);
+      await settle([a, b], [scope]);
+
+      await a.update('messages', ids.message, {'content': 'From a'});
+      await a.sync.push();
+      await Future<void>.delayed(const Duration(milliseconds: 3));
+      final onB = (await b.idOf('messages', await a.uidOf('messages', 1)))!;
+      await b.update('messages', onB, {'content': 'From b'});
+      await settle([a, b], [scope]);
+
+      expect(a.conflicts, hasLength(1), reason: "a's text lost");
+      expect(a.conflicts.single.lost, 'From a');
+      expect(a.conflicts.single.kept, 'From b');
+      expect(a.conflicts.single.keptBy, 'b');
+      expect(b.conflicts, isEmpty);
+      for (final device in [a, b]) {
+        expect([
+          for (final row in await device.rows('messages')) row['content'],
+        ], unorderedEquals(['From b', 'From a']));
+      }
+      expect(await b.snapshot(), await a.snapshot());
+    });
+
+    test('a suggestion once used stays used', () async {
+      final a = await device('a');
+      final b = await device('b');
+      final ids = await story(a);
+      final suggestion = await a.insert('suggestions', {
+        'message_id': ids.message,
+        'text': 'Run',
+      });
+      final scope = await a.uidOf('stories', ids.story);
+      await settle([a, b], [scope]);
+
+      final onB = (await b.idOf(
+        'suggestions',
+        await a.uidOf('suggestions', suggestion),
+      ))!;
+      await b.update('suggestions', onB, {'is_used': 1});
+      await b.sync.push();
+      await Future<void>.delayed(const Duration(milliseconds: 3));
+      await a.update('suggestions', suggestion, {'text': 'Hide'});
+      await a.update('suggestions', suggestion, {'is_used': 0});
+      await settle([a, b], [scope]);
+      for (final device in [a, b]) {
+        final row = (await device.rows('suggestions')).single;
+        expect((row['text'], row['is_used']), ('Hide', 1));
+      }
+    });
+
+    test('a device unsetting a used suggestion gets it back', () async {
+      final a = await device('a');
+      final b = await device('b');
+      final ids = await story(a);
+      final suggestion = await a.insert('suggestions', {
+        'message_id': ids.message,
+        'text': 'Run',
+        'is_used': 1,
+      });
+      final scope = await a.uidOf('stories', ids.story);
+      await settle([a, b], [scope]);
+      await b.update(
+        'suggestions',
+        (await b.rows('suggestions')).single['id']!,
+        {'is_used': 0},
+      );
+      await settle([b, a], [scope]);
+      expect((await a.rows('suggestions')).single['is_used'], 1);
+      expect((await b.rows('suggestions')).single['is_used'], 1);
+      expect(suggestion, isPositive);
+    });
+
+    test('what a conflict rule writes leaves in the same round', () async {
+      Future<void> keepAsVariant(Device device, RowConflict conflict) async {
+        await device.insert('messages', {
+          'chapter_id': (await device.rows('chapters')).single['id'],
+          'content': conflict.lost,
+          'order': 1.0,
+          'variant_index': 1,
+        });
+      }
+
+      final a = await device('a', onMessageConflict: keepAsVariant);
+      final b = await device('b');
+      final ids = await story(a);
+      final scope = await a.uidOf('stories', ids.story);
+      await settle([a, b], [scope]);
+      await a.update('messages', ids.message, {'content': 'From a'});
+      await a.sync.push();
+      await Future<void>.delayed(const Duration(milliseconds: 3));
+      await b.update('messages', (await b.rows('messages')).single['id']!, {
+        'content': 'From b',
+      });
+      await b.insert('prompts', {'name': 'Terse', 'content': 'Be brief.'});
+      await b.sync.push();
+
+      // The library comes after the story, and its round stamps the
+      // variant before the last send.
+      await a.sync.sync([scope, 'library']);
+      expect(await a.value('SELECT count(*) FROM sync_pending'), 0);
+      await b.sync.sync([scope]);
+      expect(await b.rows('messages'), hasLength(2));
+    });
+
+    test('a conflict on a row deleted in the same round is let go', () async {
+      final a = await device('a');
+      final b = await device(
+        'b',
+        onMessageConflict: (device, conflict) async =>
+            fail('the message is gone'),
+      );
+      final ids = await story(a);
+      final scope = await a.uidOf('stories', ids.story);
+      await settle([a, b], [scope]);
+      await b.update('messages', (await b.rows('messages')).single['id']!, {
+        'content': 'From b',
+      });
+      await Future<void>.delayed(const Duration(milliseconds: 3));
+      await a.update('messages', ids.message, {'content': 'From a'});
+      await a.sync.push();
+      await a.delete('messages', ids.message);
+      await a.sync.push();
+      await b.sync.sync([scope]);
+      expect(await b.rows('messages'), isEmpty);
+    });
+
+    test('blobs travel', () async {
+      final a = await device('a');
+      final b = await device('b');
+      final ids = await story(a);
+      await a.update('messages', ids.message, {
+        'data': Uint8List.fromList([0, 1, 255]),
+      });
+      final scope = await a.uidOf('stories', ids.story);
+      await settle([a, b], [scope]);
+      expect((await b.rows('messages')).single['data'], [0, 1, 255]);
+    });
+
+    test('pulled rows wake the app\'s queries', () async {
+      final a = await device('a');
+      final b = await device('b');
+      final ids = await story(a);
+      await a.sync.push();
+      final updates = <Set<TableUpdate>>[];
+      final subscription = b.db
+          .tableUpdates(TableUpdateQuery.onTableName('messages'))
+          .listen(updates.add);
+      addTearDown(subscription.cancel);
+      await b.sync.sync([await a.uidOf('stories', ids.story)]);
+      await Future<void>.delayed(Duration.zero);
+      expect(updates, isNotEmpty);
+    });
+  });
+
+  group('deletion', () {
+    test(
+      'a deleted chapter takes its messages, even ones made meanwhile',
+      () async {
+        final a = await device('a');
+        final b = await device('b');
+        final ids = await story(a);
+        final scope = await a.uidOf('stories', ids.story);
+        await settle([a, b], [scope]);
+
+        await a.delete('messages', ids.message);
+        await a.delete('chapters', ids.chapter);
+        final chapter = (await b.rows('chapters')).single['id']! as int;
+        final messageOnB = (await b.rows('messages')).single['id']!;
+        await b.update('messages', messageOnB, {'content': 'Edited'});
+        await b.insert('messages', {
+          'chapter_id': chapter,
+          'content': 'Added',
+          'order': 2.0,
+        });
+        await a.sync.push();
+        await settle([b, a], [scope]);
+
+        for (final device in [a, b]) {
+          expect(await device.rows('chapters'), isEmpty);
+          expect(await device.rows('messages'), isEmpty);
+          expect(await device.rows('stories'), hasLength(1));
+        }
+        expect(await b.snapshot(), await a.snapshot());
+      },
+    );
+
+    test('a deleted branch leaves its messages unassigned', () async {
+      final a = await device('a');
+      final b = await device('b');
+      final ids = await story(a);
+      final branch = await a.insert('branches', {
+        'story_id': ids.story,
+        'name': 'Alt',
+      });
+      await a.update('messages', ids.message, {'branch_id': branch});
+      final scope = await a.uidOf('stories', ids.story);
+      await settle([a, b], [scope]);
+      expect((await b.rows('messages')).single['branch_id'], isNotNull);
+
+      await a.update('messages', ids.message, {'branch_id': null});
+      await a.delete('branches', branch);
+      await settle([a, b], [scope]);
+      expect(await b.rows('branches'), isEmpty);
+      expect((await b.rows('messages')).single['branch_id'], isNull);
+      expect(await b.snapshot(), await a.snapshot());
+    });
+
+    test(
+      'a row deleted elsewhere is not brought back by an old edit',
+      () async {
+        final offline = LossyLog(log);
+        final a = await device('a');
+        final b = await device('b', through: offline);
+        final ids = await story(a);
+        final scope = await a.uidOf('stories', ids.story);
+        await settle([a, b], [scope]);
+
+        offline.offline = true;
+        final onB = (await b.rows('messages')).single['id']!;
+        await b.update('messages', onB, {'content': 'Offline edit'});
+        await a.delete('messages', ids.message);
+        await a.sync.push();
+        offline.offline = false;
+        await settle([b, a], [scope]);
+        for (final device in [a, b]) {
+          expect(await device.rows('messages'), isEmpty);
+        }
+      },
+    );
+  });
+
+  group('the log', () {
+    test('a batch whose reply was lost is committed once', () async {
+      final lossy = LossyLog(log);
+      final a = await device('a', through: lossy);
+      final ids = await story(a);
+      lossy.loseNextReply = true;
+      await expectLater(a.sync.push(), throwsStateError);
+      await a.sync.push();
+      expect(log.length(await a.uidOf('stories', ids.story)), 1);
+    });
+
+    test('ten edits to one message send one change', () async {
+      final a = await device('a');
+      final ids = await story(a);
+      await a.sync.push();
+      for (var i = 0; i < 10; i++) {
+        await a.update('messages', ids.message, {'content': 'Take $i'});
+      }
+      await a.sync.push();
+      final scope = await a.uidOf('stories', ids.story);
+      final batch = RowBatch.decode((await log.after(scope, 1)).single.bytes);
+      expect(batch.changes, hasLength(1));
+      final put = batch.changes.single as RowPut;
+      expect(put.fields.keys, ['content']);
+      expect(put.fields['content']!.value, 'Take 9');
+    });
+
+    test(
+      'a batch in a newer format stops the scope with nothing applied',
+      () async {
+        final a = await device('a');
+        final ids = await story(a);
+        await a.sync.push();
+        final scope = await a.uidOf('stories', ids.story);
+        final newer = RowBatch(
+          id: 'x',
+          scope: scope,
+          device: 'z',
+          changes: const [],
+        ).encode();
+        final b = await device('b');
+        await log.commit(scope, 'newer', _withFormat(newer, 2));
+        await expectLater(
+          b.sync.sync([scope]),
+          throwsA(isA<RowBatchFormatException>()),
+        );
+        expect(await b.rows('stories'), isEmpty);
+        expect(await b.value('SELECT count(*) FROM sync_scopes'), 0);
+      },
+    );
+
+    test('a message waits for a prompt from the library', () async {
+      final a = await device('a');
+      final b = await device('b');
+      final ids = await story(a);
+      final prompt = await a.insert('prompts', {
+        'name': 'Terse',
+        'content': 'Be brief.',
+      });
+      await a.update('messages', ids.message, {'prompt_id': prompt});
+      await a.sync.push();
+      final scope = await a.uidOf('stories', ids.story);
+
+      await b.sync.sync([scope]);
+      expect(await b.rows('messages'), isEmpty, reason: 'it waits');
+      expect(await b.rows('chapters'), hasLength(1));
+      await b.sync.sync(['library']);
+      final message = (await b.rows('messages')).single;
+      expect(message['prompt_id'], (await b.rows('prompts')).single['id']);
+      expect(await b.snapshot(), await a.snapshot());
+    });
+  });
+
+  group('baselines', () {
+    test(
+      'a new device starts from a baseline and the batches after it',
+      () async {
+        final a = await device('a');
+        final ids = await story(a);
+        final gone = await a.insert('messages', {
+          'chapter_id': ids.chapter,
+          'content': 'Gone',
+          'order': 2.0,
+        });
+        await a.sync.push();
+        await a.delete('messages', gone);
+        await a.update('stories', ids.story, {'title': 'Noon'});
+        await a.sync.push();
+        final scope = await a.uidOf('stories', ids.story);
+        final baseline = await a.sync.baseline(scope);
+        expect(baseline.position, 0, reason: 'a has pulled nothing');
+        await a.sync.sync([scope]);
+        final later = await a.sync.baseline(scope);
+        expect(later.position, 2);
+
+        await a.update('messages', ids.message, {'content': 'After'});
+        await a.sync.push();
+
+        final c = await device('c');
+        await c.sync.startFrom(scope, later.bytes, later.position);
+        expect((await c.rows('stories')).single['title'], 'Noon');
+        expect(await c.rows('messages'), hasLength(1));
+        await c.sync.sync([scope]);
+        expect(await c.snapshot(), await a.snapshot());
+        expect(
+          await c.value('SELECT count(*) FROM sync_tombstones'),
+          1,
+          reason: 'the deletion came along',
+        );
+        expect(c.conflicts, isEmpty);
+      },
+    );
+  });
+}
+
+final _uuidV7 = RegExp(
+  r'^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$',
+);
+
+/// [bytes] rewritten to claim another format.
+Uint8List _withFormat(Uint8List bytes, int format) {
+  final json =
+      jsonDecode(utf8.decode(const GZipDecoder().decodeBytes(bytes)))
+          as Map<String, Object?>;
+  json['format'] = format;
+  return Uint8List.fromList(
+    const GZipEncoder().encodeBytes(utf8.encode(jsonEncode(json))),
+  );
+}

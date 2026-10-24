@@ -1,0 +1,97 @@
+import 'synced_table.dart';
+
+/// The milliseconds since 1970, as SQLite knows them. 'now' holds still
+/// through one statement, so the parts of one uid agree.
+const sqlNow = "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)";
+
+/// A UUIDv7 made by SQLite: the time first, so new rows sort late, then
+/// random bits.
+const sqlUuid =
+    "printf('%08x-%04x-7', $sqlNow / 65536, $sqlNow % 65536)"
+    ' || substr(lower(hex(randomblob(2))), 2)'
+    " || '-' || substr('89ab', 1 + abs(random()) % 4, 1)"
+    ' || substr(lower(hex(randomblob(2))), 2)'
+    " || '-' || lower(hex(randomblob(6)))";
+
+/// Quotes [name] for SQL.
+String q(String name) => '"${name.replaceAll('"', '""')}"';
+
+/// The tables this package keeps beside the app's.
+const bookkeeping = [
+  // A row while pulled changes are written, which turns the triggers off.
+  'CREATE TABLE IF NOT EXISTS sync_applying (one INTEGER PRIMARY KEY)',
+  'CREATE TABLE IF NOT EXISTS sync_meta '
+      '(key TEXT PRIMARY KEY, value TEXT NOT NULL)',
+  // Local writes not yet stamped: '*' in cols for a new row.
+  'CREATE TABLE IF NOT EXISTS sync_outbox ('
+      'seq INTEGER PRIMARY KEY AUTOINCREMENT, tbl TEXT NOT NULL, '
+      'uid TEXT, op TEXT NOT NULL, cols TEXT NOT NULL, at INTEGER NOT NULL)',
+  // The scope of every row that has synced, kept for when it is deleted.
+  'CREATE TABLE IF NOT EXISTS sync_rows ('
+      'tbl TEXT NOT NULL, uid TEXT NOT NULL, scope TEXT NOT NULL, '
+      'PRIMARY KEY (tbl, uid)) WITHOUT ROWID',
+  'CREATE INDEX IF NOT EXISTS sync_rows_scope ON sync_rows (scope)',
+  // The clock of each field's current value.
+  'CREATE TABLE IF NOT EXISTS sync_clocks ('
+      'tbl TEXT NOT NULL, uid TEXT NOT NULL, col TEXT NOT NULL, '
+      'hlc TEXT NOT NULL, PRIMARY KEY (tbl, uid, col)) WITHOUT ROWID',
+  'CREATE TABLE IF NOT EXISTS sync_tombstones ('
+      'tbl TEXT NOT NULL, uid TEXT NOT NULL, scope TEXT NOT NULL, '
+      'hlc TEXT NOT NULL, PRIMARY KEY (tbl, uid)) WITHOUT ROWID',
+  'CREATE INDEX IF NOT EXISTS sync_tombstones_scope '
+      'ON sync_tombstones (scope)',
+  // Stamped batches, until the log has them.
+  'CREATE TABLE IF NOT EXISTS sync_pending ('
+      'seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, '
+      'scope TEXT NOT NULL, bytes BLOB NOT NULL)',
+  // Each scope's position in its log.
+  'CREATE TABLE IF NOT EXISTS sync_scopes ('
+      'scope TEXT PRIMARY KEY, position INTEGER NOT NULL)',
+  // Pulled changes that wait for a row they refer to.
+  'CREATE TABLE IF NOT EXISTS sync_parked ('
+      'seq INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, '
+      'bytes BLOB NOT NULL)',
+];
+
+/// The statements that make [table] record its writes: its uid filled on
+/// insert, and each write noted in the outbox unless pulled changes are
+/// being applied.
+List<String> triggersFor(SyncedTable table) {
+  final t = q(table.name);
+  final name = table.name;
+  final uid = q(table.uid);
+  final key = q(table.key);
+  final idle = 'NOT EXISTS (SELECT 1 FROM sync_applying)';
+  final changed = [
+    for (final column in table.columns)
+      'CASE WHEN OLD.${q(column)} IS NOT NEW.${q(column)} '
+          "THEN '$column,' ELSE '' END",
+  ].join(' || ');
+  final anyChanged = [
+    for (final column in table.columns)
+      'OLD.${q(column)} IS NOT NEW.${q(column)}',
+  ].join(' OR ');
+  final fill = table.uid == table.key
+      ? ''
+      : 'UPDATE $t SET $uid = $sqlUuid '
+            'WHERE $key = NEW.$key AND $uid IS NULL; ';
+  return [
+    'DROP TRIGGER IF EXISTS ${q('sync_${name}_insert')}',
+    'DROP TRIGGER IF EXISTS ${q('sync_${name}_update')}',
+    'DROP TRIGGER IF EXISTS ${q('sync_${name}_delete')}',
+    'CREATE TRIGGER ${q('sync_${name}_insert')} AFTER INSERT ON $t '
+        'WHEN $idle BEGIN $fill'
+        'INSERT INTO sync_outbox (tbl, uid, op, cols, at) VALUES '
+        "('$name', (SELECT $uid FROM $t WHERE $key = NEW.$key), 'put', '*', "
+        '$sqlNow); END',
+    if (anyChanged.isNotEmpty)
+      'CREATE TRIGGER ${q('sync_${name}_update')} AFTER UPDATE ON $t '
+          'WHEN $idle AND ($anyChanged) BEGIN '
+          'INSERT INTO sync_outbox (tbl, uid, op, cols, at) VALUES '
+          "('$name', NEW.$uid, 'put', $changed, $sqlNow); END",
+    'CREATE TRIGGER ${q('sync_${name}_delete')} AFTER DELETE ON $t '
+        'WHEN $idle BEGIN '
+        'INSERT INTO sync_outbox (tbl, uid, op, cols, at) VALUES '
+        "('$name', OLD.$uid, 'delete', '', $sqlNow); END",
+  ];
+}
