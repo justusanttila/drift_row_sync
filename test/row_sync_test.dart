@@ -113,6 +113,44 @@ void main() {
       expect(uid.read<String>('uid'), matches(_uuidV7));
     });
 
+    test('rows written before sync was installed go out at the first '
+        'round, once', () async {
+      final db = TestDatabase();
+      addTearDown(db.close);
+      for (final statement in schema) {
+        await db.customStatement(statement);
+      }
+      await db.customStatement("INSERT INTO stories (title) VALUES ('Old')");
+      await db.customStatement(
+        "INSERT INTO chapters (story_id, number, summary) VALUES (1, 1, 'A')",
+      );
+      await db.customStatement(
+        "INSERT INTO prompts (name, content) VALUES ('Noir', 'Rain.')",
+      );
+      final sync = RowSync(db, registry(), device: 'a', log: log);
+      await sync.install();
+      await sync.install();
+      final uid = (await db.customSelect('SELECT uid FROM stories').getSingle())
+          .read<String>('uid');
+      await sync.sync([uid, 'library']);
+
+      final b = await device('b');
+      await b.sync.sync([uid, 'library']);
+      expect((await b.rows('stories')).single['title'], 'Old');
+      expect((await b.rows('chapters')).single['summary'], 'A');
+      expect((await b.rows('prompts')).single['content'], 'Rain.');
+
+      await RowSync(db, registry(), device: 'a', log: log).install();
+      expect(
+        (await db
+                .customSelect('SELECT count(*) AS n FROM sync_outbox')
+                .getSingle())
+            .read<int>('n'),
+        0,
+        reason: 'installed again, nothing is sent again',
+      );
+    });
+
     test('a row made and deleted between rounds never leaves', () async {
       final a = await device('a');
       final ids = await story(a);

@@ -78,11 +78,19 @@ class RowSync {
   /// Creates the bookkeeping tables and the triggers, and gives rows
   /// without a uid one. Run it on every open, after the app's migrations,
   /// so the triggers follow the registry.
+  ///
+  /// The rows a table already holds when its triggers are first made were
+  /// written before anything recorded them: they go out as new rows at the
+  /// next round, so turning sync on later sends what was there.
   Future<void> install() => db.transaction(() async {
     for (final statement in bookkeeping) {
       await db.customStatement(statement);
     }
     for (final table in tables) {
+      final recorded = await _select(
+        "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ?",
+        ['sync_${table.name}_insert'],
+      );
       if (table.uid != table.key) {
         await db.customStatement(
           'UPDATE ${q(table.name)} SET ${q(table.uid)} = $sqlUuid '
@@ -96,6 +104,16 @@ class RowSync {
       }
       for (final statement in triggersFor(table)) {
         await db.customStatement(statement);
+      }
+      if (recorded.isEmpty) {
+        await db.customStatement(
+          'INSERT INTO sync_outbox (tbl, uid, op, cols, at) '
+          "SELECT ?, ${q(table.uid)}, 'put', '*', $sqlNow "
+          'FROM ${q(table.name)} WHERE ${q(table.uid)} NOT IN '
+          '(SELECT uid FROM sync_rows WHERE tbl = ?) '
+          'ORDER BY ${q(table.key)}',
+          [table.name, table.name],
+        );
       }
     }
   });
