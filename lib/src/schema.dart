@@ -47,6 +47,10 @@ const bookkeeping = [
   // Each scope's position in its log.
   'CREATE TABLE IF NOT EXISTS sync_scopes ('
       'scope TEXT PRIMARY KEY, position INTEGER NOT NULL)',
+  // References to rows not here yet, held while the column stays empty.
+  'CREATE TABLE IF NOT EXISTS sync_refs ('
+      'tbl TEXT NOT NULL, uid TEXT NOT NULL, col TEXT NOT NULL, '
+      'target TEXT NOT NULL, PRIMARY KEY (tbl, uid, col)) WITHOUT ROWID',
   // Pulled changes that wait for a row they refer to.
   'CREATE TABLE IF NOT EXISTS sync_parked ('
       'seq INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, '
@@ -79,6 +83,7 @@ List<String> triggersFor(SyncedTable table) {
     'DROP TRIGGER IF EXISTS ${q('sync_${name}_insert')}',
     'DROP TRIGGER IF EXISTS ${q('sync_${name}_update')}',
     'DROP TRIGGER IF EXISTS ${q('sync_${name}_delete')}',
+    'DROP TRIGGER IF EXISTS ${q('sync_${name}_rename')}',
     'CREATE TRIGGER ${q('sync_${name}_insert')} AFTER INSERT ON $t '
         'WHEN $idle BEGIN $fill'
         'INSERT INTO sync_outbox (tbl, uid, op, cols, at) VALUES '
@@ -89,6 +94,18 @@ List<String> triggersFor(SyncedTable table) {
           'WHEN $idle AND ($anyChanged) BEGIN '
           'INSERT INTO sync_outbox (tbl, uid, op, cols, at) VALUES '
           "('$name', NEW.$uid, 'put', $changed, $sqlNow); END",
+    // A uid set again before the row first synced (the app giving a new
+    // story the id it chose) makes it a new row. Once other devices know
+    // the row by its uid, it keeps it.
+    'CREATE TRIGGER ${q('sync_${name}_rename')} AFTER UPDATE OF $uid ON $t '
+        'WHEN $idle AND OLD.$uid IS NOT NULL AND OLD.$uid IS NOT NEW.$uid '
+        'BEGIN '
+        "SELECT RAISE(ABORT, 'A synced row keeps its uid') WHERE EXISTS "
+        "(SELECT 1 FROM sync_rows WHERE tbl = '$name' AND uid = OLD.$uid); "
+        'INSERT INTO sync_outbox (tbl, uid, op, cols, at) VALUES '
+        "('$name', OLD.$uid, 'delete', '', $sqlNow); "
+        'INSERT INTO sync_outbox (tbl, uid, op, cols, at) VALUES '
+        "('$name', NEW.$uid, 'put', '*', $sqlNow); END",
     'CREATE TRIGGER ${q('sync_${name}_delete')} AFTER DELETE ON $t '
         'WHEN $idle BEGIN '
         'INSERT INTO sync_outbox (tbl, uid, op, cols, at) VALUES '

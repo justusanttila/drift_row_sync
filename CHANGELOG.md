@@ -1,3 +1,15 @@
+## 0.1.1
+
+- An optional reference to a row not here yet stays empty until the row
+  comes, instead of holding back its whole row; two rows that referred to
+  each other used to wait for ever.
+- A required (NOT NULL) reference is kept like an owner: the row goes when
+  the row it refers to is deleted, and waits when it came empty, where
+  both used to fail the whole round.
+- A uid set again before the row first synced makes it a new row (the app
+  choosing a new story's id); it used to leave the row unsynced. A synced
+  row's uid can't be changed.
+
 ## 0.1.0
 
 - First version: table registry, uids, capture triggers, HLC field clocks,

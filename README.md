@@ -45,11 +45,14 @@ design and its reasons are in the ChapterAI sync plan, "Proposed design".
     a variant. Only the device whose value lost is told, so the variant is
     made once.
   - A deleted row leaves a tombstone, and no later change brings it back.
-    Rows it owns go with it, even ones another device added meanwhile, and
-    other references to it are cleared.
-  - A change that refers to a row this device doesn't have yet (a prompt in
-    the library, pulled after the story) waits in `sync_parked` until it
-    arrives.
+    Rows it owns or that require it (a NOT NULL reference) go with it, even
+    ones another device added meanwhile, and other references to it are
+    cleared.
+  - A reference to a row this device doesn't have yet (a prompt in the
+    library, pulled after the story) leaves an optional column empty until
+    that row comes (`sync_refs`), so rows that refer to each other can't
+    wait on each other. A row whose owner or a required reference is
+    missing waits whole in `sync_parked`.
   - `onApplied` sees every row the round inserted, updated or deleted, with
     the device that made the change, for rules that look across rows (a
     continuation forked into a branch).
@@ -62,6 +65,9 @@ design and its reasons are in the ChapterAI sync plan, "Proposed design".
 
 ## Limits
 
+- A row keeps its uid once it has synced: setting it again is refused.
+  Before that, the app may set its own (ChapterAI gives a new story the id
+  it chose).
 - A row stays in the scope it was first synced to: changing its owner
   column (moving a chapter to another story) is not supported.
 - A table only a newer build syncs is skipped by older builds; a change

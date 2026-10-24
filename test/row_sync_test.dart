@@ -82,6 +82,25 @@ void main() {
       expect(await a.value('SELECT count(*) FROM sync_outbox'), 5);
     });
 
+    test('a uid set again before the row synced makes it a new row', () async {
+      final a = await device('a');
+      final story = await a.insert('stories', {'title': 'Night'});
+      await a.update('stories', story, {'uid': 'chosen-by-the-app'});
+      await a.sync.push();
+      expect(log.length('chosen-by-the-app'), 1);
+
+      final b = await device('b');
+      await b.sync.sync(['chosen-by-the-app']);
+      expect(await b.uidOf('stories', 1), 'chosen-by-the-app');
+      expect(await b.rows('stories'), hasLength(1));
+
+      await expectLater(
+        a.update('stories', story, {'uid': 'another'}),
+        throwsA(anything),
+        reason: 'once synced, a row keeps its uid',
+      );
+    });
+
     test('rows there before sync was installed get uids', () async {
       final db = TestDatabase();
       addTearDown(db.close);
@@ -113,6 +132,7 @@ void main() {
       await a.insert('memories', {
         'id': 'mem-1',
         'story_id': ids.story,
+        'chapter_id': ids.chapter,
         'name': 'Ada',
       });
       await a.sync.push();
@@ -419,6 +439,58 @@ void main() {
     );
   });
 
+  group('required references', () {
+    test('a row whose required reference came empty waits', () async {
+      final a = await device('a');
+      final b = await device('b');
+      final ids = await story(a);
+      // Written on a with a chapter that isn't there.
+      await a.insert('memories', {
+        'id': 'mem-1',
+        'story_id': ids.story,
+        'chapter_id': 999,
+        'name': 'Ada',
+      });
+      await a.sync.push();
+      await b.sync.sync([await a.uidOf('stories', ids.story)]);
+      expect(
+        await b.rows('chapters'),
+        hasLength(1),
+        reason: 'the rest went in',
+      );
+      expect(await b.rows('memories'), isEmpty);
+      expect(await b.value('SELECT count(*) FROM sync_parked'), 1);
+    });
+
+    test('a deleted row takes the rows that require it', () async {
+      final a = await device('a');
+      final b = await device('b');
+      final ids = await story(a);
+      await a.insert('memories', {
+        'id': 'mem-1',
+        'story_id': ids.story,
+        'chapter_id': ids.chapter,
+        'name': 'Ada',
+      });
+      final scope = await a.uidOf('stories', ids.story);
+      await settle([a, b], [scope]);
+      await a.delete('messages', ids.message);
+      await a.delete('memories', 'mem-1');
+      await a.delete('chapters', ids.chapter);
+      await a.sync.push();
+      await b.insert('memories', {
+        'id': 'mem-2',
+        'story_id': (await b.rows('stories')).single['id'],
+        'chapter_id': (await b.rows('chapters')).single['id'],
+        'name': 'Bo',
+      });
+      await settle([b, a], [scope]);
+      for (final device in [a, b]) {
+        expect(await device.rows('memories'), isEmpty);
+      }
+    });
+  });
+
   group('the log', () {
     test('a batch whose reply was lost is committed once', () async {
       final lossy = LossyLog(log);
@@ -470,7 +542,7 @@ void main() {
       },
     );
 
-    test('a message waits for a prompt from the library', () async {
+    test('a prompt from the library is filled in once it comes', () async {
       final a = await device('a');
       final b = await device('b');
       final ids = await story(a);
@@ -483,11 +555,64 @@ void main() {
       final scope = await a.uidOf('stories', ids.story);
 
       await b.sync.sync([scope]);
-      expect(await b.rows('messages'), isEmpty, reason: 'it waits');
-      expect(await b.rows('chapters'), hasLength(1));
+      expect(
+        (await b.rows('messages')).single['prompt_id'],
+        isNull,
+        reason: 'the message shows, its prompt still to come',
+      );
       await b.sync.sync(['library']);
       final message = (await b.rows('messages')).single;
       expect(message['prompt_id'], (await b.rows('prompts')).single['id']);
+      expect(await b.value('SELECT count(*) FROM sync_refs'), 0);
+      expect(await b.snapshot(), await a.snapshot());
+    });
+
+    test('a baseline carries a reference still waiting', () async {
+      final a = await device('a');
+      final b = await device('b');
+      final ids = await story(a);
+      final prompt = await a.insert('prompts', {'name': 'T', 'content': 'c'});
+      await a.update('messages', ids.message, {'prompt_id': prompt});
+      await a.sync.push();
+      final scope = await a.uidOf('stories', ids.story);
+      await b.sync.sync([scope]);
+      final baseline = await b.sync.baseline(scope);
+
+      final c = await device('c');
+      await c.sync.startFrom(scope, baseline.bytes, baseline.position);
+      await c.sync.sync(['library']);
+      expect(
+        (await c.rows('messages')).single['prompt_id'],
+        (await c.rows('prompts')).single['id'],
+      );
+    });
+
+    test('rows that refer to each other arrive together', () async {
+      final a = await device('a');
+      final b = await device('b');
+      final ids = await story(a);
+      final branch = await a.insert('branches', {
+        'story_id': ids.story,
+        'name': 'Alt',
+      });
+      final message = await a.insert('messages', {
+        'chapter_id': ids.chapter,
+        'branch_id': branch,
+        'content': 'First in Alt',
+        'order': 2.0,
+      });
+      await a.update('branches', branch, {'root_message_id': message});
+      await a.sync.push();
+      await b.sync.sync([await a.uidOf('stories', ids.story)]);
+
+      final onB = (await b.rows('branches')).single;
+      final first = (await b.rows(
+        'messages',
+        "content = 'First in Alt'",
+      )).single;
+      expect(onB['root_message_id'], first['id']);
+      expect(first['branch_id'], onB['id']);
+      expect(await b.value('SELECT count(*) FROM sync_parked'), 0);
       expect(await b.snapshot(), await a.snapshot());
     });
   });

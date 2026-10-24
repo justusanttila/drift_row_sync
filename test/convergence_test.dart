@@ -93,6 +93,11 @@ Future<void> _run(int seed) async {
             'DELETE FROM suggestions WHERE message_id = ?',
             [message],
           );
+          await device.db.customStatement(
+            'UPDATE branches SET root_message_id = NULL '
+            'WHERE root_message_id = ?',
+            [message],
+          );
           await device.delete('messages', message);
         }
       case 20 when random.nextInt(3) == 0:
@@ -104,7 +109,16 @@ Future<void> _run(int seed) async {
             [chapter],
           );
           await device.db.customStatement(
+            'UPDATE branches SET root_message_id = NULL WHERE root_message_id '
+            'IN (SELECT id FROM messages WHERE chapter_id = ?)',
+            [chapter],
+          );
+          await device.db.customStatement(
             'DELETE FROM messages WHERE chapter_id = ?',
+            [chapter],
+          );
+          await device.db.customStatement(
+            'DELETE FROM memories WHERE chapter_id = ?',
             [chapter],
           );
           await device.delete('chapters', chapter);
@@ -130,6 +144,9 @@ Future<void> _run(int seed) async {
           });
           if (await pick(device, 'messages') case final message?) {
             await device.update('messages', message, {'branch_id': branch});
+            await device.update('branches', branch, {
+              'root_message_id': message,
+            });
           }
         }
       case 26:
@@ -143,10 +160,14 @@ Future<void> _run(int seed) async {
       case 27:
         await device.insert('prompts', {'name': 'p', 'content': 'c'});
       case 28:
-        if (await pick(device, 'stories') case final story?) {
+        if (await pick(device, 'chapters') case final chapter?) {
           await device.insert('memories', {
             'id': 'mem-${random.nextInt(1 << 32)}',
-            'story_id': story,
+            'story_id': await device.value(
+              'SELECT story_id FROM chapters WHERE id = ?',
+              [chapter],
+            ),
+            'chapter_id': chapter,
             'name': 'n',
           });
         }
