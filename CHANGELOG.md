@@ -1,3 +1,9 @@
+## 0.1.2
+
+- The rows a table already holds when `install()` first makes its triggers
+  go out at the next round. They used to stay on the device until edited,
+  so turning sync on in an app with data sent nothing of it.
+
 ## 0.1.1
 
 - An optional reference to a row not here yet stays empty until the row

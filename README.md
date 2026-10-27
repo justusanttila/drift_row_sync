@@ -28,7 +28,9 @@ design and its reasons are in the ChapterAI sync plan, "Proposed design".
 - **Capture.** Triggers on each table write `(table, uid, op, changed
   columns)` into `sync_outbox` in the same transaction as the write, so
   every code path is caught. While pulled changes are written, the triggers
-  are off, so nothing echoes back.
+  are off, so nothing echoes back. The rows a table holds when its
+  triggers are first installed go out as new rows, so an app can turn
+  sync on long after the data was written.
 - **Stamping.** A round first turns the outbox into batches: ten edits to
   one row become one change, each changed field gets a hybrid logical clock
   reading (`Hlc`: wall time of the edit, a counter, the device), and one
