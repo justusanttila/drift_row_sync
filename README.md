@@ -109,3 +109,7 @@ await sync.sync(storyUids);
 `dart test` runs them on in-memory SQLite. `test/convergence_test.dart`
 lets three devices write, delete, go offline, lose replies and sync in
 random order, then checks that all of them end with the same rows.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
