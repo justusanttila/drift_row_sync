@@ -8,8 +8,7 @@ theirs. It is plain Dart on `drift`, without Flutter or code generation.
 
 It knows nothing of keys or servers. The app hands it a `RowLog`; in
 ChapterAI that log seals each batch with the story's key and keeps it in
-`encrypted_sync`'s change log, so the server only orders ciphertext. The
-design and its reasons are in the ChapterAI sync plan, "Proposed design".
+`encrypted_sync`'s change log, so the server only orders ciphertext.
 
 ## How it works
 
@@ -109,3 +108,7 @@ await sync.sync(storyUids);
 `dart test` runs them on in-memory SQLite. `test/convergence_test.dart`
 lets three devices write, delete, go offline, lose replies and sync in
 random order, then checks that all of them end with the same rows.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
