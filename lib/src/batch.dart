@@ -5,6 +5,12 @@ import 'package:archive/archive.dart';
 
 import 'hlc.dart';
 
+/// [bytes] gzipped. Written so it reads the same with archive 3 (which
+/// may return null) and 4, for apps held at 3 by other packages (epubx).
+List<int> _gzip(List<int> bytes) => _encode(bytes) ?? const [];
+
+List<int>? _encode(List<int> bytes) => GZipEncoder().encode(bytes);
+
 /// The batch format this build writes and reads. A batch in a newer one
 /// stops its scope's sync with nothing applied.
 const rowBatchFormat = 1;
@@ -81,9 +87,7 @@ class RowBatch {
       if (baseline) 'baseline': true,
       'changes': [for (final change in changes) _encodeChange(change)],
     };
-    return Uint8List.fromList(
-      const GZipEncoder().encodeBytes(utf8.encode(jsonEncode(json))),
-    );
+    return Uint8List.fromList(_gzip(utf8.encode(jsonEncode(json))));
   }
 
   /// About how many bytes [change] adds to a batch before compression,
@@ -115,7 +119,7 @@ class RowBatch {
   static RowBatch decode(Uint8List bytes) {
     final Object? json;
     try {
-      json = jsonDecode(utf8.decode(const GZipDecoder().decodeBytes(bytes)));
+      json = jsonDecode(utf8.decode(GZipDecoder().decodeBytes(bytes)));
     } on Object catch (error) {
       throw RowBatchFormatException('Unreadable batch: $error');
     }

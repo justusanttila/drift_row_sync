@@ -750,10 +750,11 @@ final _uuidV7 = RegExp(
 /// [bytes] rewritten to claim another format.
 Uint8List _withFormat(Uint8List bytes, int format) {
   final json =
-      jsonDecode(utf8.decode(const GZipDecoder().decodeBytes(bytes)))
+      jsonDecode(utf8.decode(GZipDecoder().decodeBytes(bytes)))
           as Map<String, Object?>;
   json['format'] = format;
-  return Uint8List.fromList(
-    const GZipEncoder().encodeBytes(utf8.encode(jsonEncode(json))),
-  );
+  return Uint8List.fromList(_gzip(utf8.encode(jsonEncode(json))) ?? const []);
 }
+
+/// Archive 3's encoder may return null; 4's never does.
+List<int>? _gzip(List<int> bytes) => GZipEncoder().encode(bytes);

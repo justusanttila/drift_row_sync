@@ -4,6 +4,8 @@
   compression by default) sends it as several batches, in order, instead
   of one the server refuses for its 4 MiB limit. A whole book or story on
   its first sync used to fail every round.
+- Takes drift from 2.28 and archive 3 or 4, so an app held at archive 3
+  by another package (HonyakuAI by epubx) can use it.
 
 ## 0.1.2
 
