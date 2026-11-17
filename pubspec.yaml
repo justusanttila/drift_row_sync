@@ -1,15 +1,18 @@
 name: drift_row_sync
 description: "Row-level sync for Drift databases: stable row ids, change capture by SQLite triggers, field clocks and per-table conflict rules, over any ordered log."
-version: 0.1.2
+version: 0.1.3
 publish_to: 'none'
 
 environment:
   sdk: ^3.10.0
 
 dependencies:
-  drift: ^2.33.0
+  # Only long-standing APIs (custom statements and selects, transactions),
+  # so apps on an older drift can use it.
+  drift: '>=2.28.0 <3.0.0'
   # Batches are gzipped JSON (dart:io would tie the package to native).
-  archive: ^4.0.0
+  # Archive 3 is allowed for apps held there by other packages (epubx).
+  archive: '>=3.6.1 <5.0.0'
 
 dev_dependencies:
   lints: ^6.0.0

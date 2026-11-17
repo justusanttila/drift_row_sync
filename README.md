@@ -33,8 +33,11 @@ ChapterAI that log seals each batch with the story's key and keeps it in
 - **Stamping.** A round first turns the outbox into batches: ten edits to
   one row become one change, each changed field gets a hybrid logical clock
   reading (`Hlc`: wall time of the edit, a counter, the device), and one
-  batch per scope waits in `sync_pending` until the log has it. A batch keeps
-  its id through retries, so a lost reply doesn't commit it twice.
+  batch per scope waits in `sync_pending` until the log has it. A scope with
+  more than `maxBatchBytes` of changes (a whole book on its first sync) is
+  cut into several batches, owners first, so each stays under what the log
+  takes. A batch keeps its id through retries, so a lost reply doesn't
+  commit it twice.
 - **Applying.** A scope's new batches are all decoded before any is
   applied (a newer format stops that scope with nothing changed), then
   applied in one transaction with the scope's position in its log.
@@ -71,6 +74,9 @@ ChapterAI that log seals each batch with the story's key and keeps it in
   it chose).
 - A row stays in the scope it was first synced to: changing its owner
   column (moving a chapter to another story) is not supported.
+- A single row change larger than `maxBatchBytes` still goes as a batch of
+  its own, which the log may refuse: keep huge values out of synced
+  columns. `baseline()` packs a whole scope into one batch.
 - A table only a newer build syncs is skipped by older builds; a change
   the batch format can't carry needs a new `rowBatchFormat`.
 
