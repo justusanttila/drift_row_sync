@@ -1,3 +1,10 @@
+## 0.1.3
+
+- A round that has more for a scope than `maxBatchBytes` (3 MiB before
+  compression by default) sends it as several batches, in order, instead
+  of one the server refuses for its 4 MiB limit. A whole book or story on
+  its first sync used to fail every round.
+
 ## 0.1.2
 
 - The rows a table already holds when `install()` first makes its triggers

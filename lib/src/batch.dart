@@ -79,33 +79,38 @@ class RowBatch {
       'scope': scope,
       'device': device,
       if (baseline) 'baseline': true,
-      'changes': [
-        for (final change in changes)
-          switch (change) {
-            RowPut(:final fields) => {
-              't': change.table,
-              'u': change.uid,
-              'f': {
-                for (final MapEntry(:key, :value) in fields.entries)
-                  key: [
-                    _encodeValue(value.value),
-                    '${value.clock}',
-                    if (value.previous != null) '${value.previous}',
-                  ],
-              },
-            },
-            RowDelete(:final clock) => {
-              't': change.table,
-              'u': change.uid,
-              'd': '$clock',
-            },
-          },
-      ],
+      'changes': [for (final change in changes) _encodeChange(change)],
     };
     return Uint8List.fromList(
       const GZipEncoder().encodeBytes(utf8.encode(jsonEncode(json))),
     );
   }
+
+  /// About how many bytes [change] adds to a batch before compression,
+  /// for splitting a round's changes into batches the log takes.
+  static int sizeOf(RowChange change) =>
+      utf8.encode(jsonEncode(_encodeChange(change))).length + 1;
+
+  static Map<String, Object?> _encodeChange(RowChange change) =>
+      switch (change) {
+        RowPut(:final fields) => {
+          't': change.table,
+          'u': change.uid,
+          'f': {
+            for (final MapEntry(:key, :value) in fields.entries)
+              key: [
+                _encodeValue(value.value),
+                '${value.clock}',
+                if (value.previous != null) '${value.previous}',
+              ],
+          },
+        },
+        RowDelete(:final clock) => {
+          't': change.table,
+          'u': change.uid,
+          'd': '$clock',
+        },
+      };
 
   static RowBatch decode(Uint8List bytes) {
     final Object? json;

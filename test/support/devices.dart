@@ -123,6 +123,7 @@ class Device {
     RowLog log, {
     Future<void> Function(Device device, RowConflict conflict)?
     onMessageConflict,
+    int maxBatchBytes = RowSync.defaultMaxBatchBytes,
   }) async {
     final db = TestDatabase();
     for (final statement in schema) {
@@ -140,6 +141,7 @@ class Device {
       device: name,
       log: log,
       onApplied: (db, changes) async => device.applied.addAll(changes),
+      maxBatchBytes: maxBatchBytes,
     );
     device = Device._(name, db, sync);
     await sync.install();

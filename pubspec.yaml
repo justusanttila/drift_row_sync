@@ -1,6 +1,6 @@
 name: drift_row_sync
 description: "Row-level sync for Drift databases: stable row ids, change capture by SQLite triggers, field clocks and per-table conflict rules, over any ordered log."
-version: 0.1.2
+version: 0.1.3
 publish_to: 'none'
 
 environment:

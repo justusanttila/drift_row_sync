@@ -31,6 +31,7 @@ class RowSync {
     required this.device,
     required this.log,
     this.onApplied,
+    this.maxBatchBytes = defaultMaxBatchBytes,
   }) : tables = List.unmodifiable(tables),
        _byName = {for (final table in tables) table.name: table} {
     for (final (index, table) in tables.indexed) {
@@ -69,11 +70,39 @@ class RowSync {
   final Future<void> Function(GeneratedDatabase db, List<AppliedChange>)?
   onApplied;
 
+  /// How many bytes of changes, before compression, go in one batch. A
+  /// round with more for a scope (a whole book on its first sync) sends
+  /// several batches, in order, so each stays under what the log takes. A
+  /// single change larger than this still goes, alone.
+  final int maxBatchBytes;
+
+  /// Well under the server's 4 MiB a batch, whatever the compression.
+  static const defaultMaxBatchBytes = 3 * 1024 * 1024;
+
   final Map<String, SyncedTable> _byName;
   final _requiredColumns = <String, Set<String>>{};
   Future<void> _running = Future.value();
 
   static final _random = Random.secure();
+
+  /// [changes] in order, cut into parts of at most [maxBatchBytes].
+  List<List<RowChange>> _split(List<RowChange> changes) {
+    final parts = <List<RowChange>>[];
+    var part = <RowChange>[];
+    var size = 0;
+    for (final change in changes) {
+      final bytes = RowBatch.sizeOf(change);
+      if (part.isNotEmpty && size + bytes > maxBatchBytes) {
+        parts.add(part);
+        part = [];
+        size = 0;
+      }
+      part.add(change);
+      size += bytes;
+    }
+    if (part.isNotEmpty) parts.add(part);
+    return parts;
+  }
 
   /// Creates the bookkeeping tables and the triggers, and gives rows
   /// without a uid one. Run it on every open, after the app's migrations,
@@ -304,20 +333,23 @@ class RowSync {
     }
 
     for (final MapEntry(key: scope, value: changes) in batches.entries) {
-      final id = _newId();
-      await db.customStatement(
-        'INSERT INTO sync_pending (id, scope, bytes) VALUES (?, ?, ?)',
-        [
-          id,
-          scope,
-          RowBatch(
-            id: id,
-            scope: scope,
-            device: device,
-            changes: changes,
-          ).encode(),
-        ],
-      );
+      // Owners come before what they own, so each part applies in order.
+      for (final part in _split(changes)) {
+        final id = _newId();
+        await db.customStatement(
+          'INSERT INTO sync_pending (id, scope, bytes) VALUES (?, ?, ?)',
+          [
+            id,
+            scope,
+            RowBatch(
+              id: id,
+              scope: scope,
+              device: device,
+              changes: part,
+            ).encode(),
+          ],
+        );
+      }
     }
     final done = [
       for (final row in outbox)

@@ -27,11 +27,13 @@ void main() {
     RowLog? through,
     Future<void> Function(Device device, RowConflict conflict)?
     onMessageConflict,
+    int maxBatchBytes = RowSync.defaultMaxBatchBytes,
   }) async {
     final device = await Device.open(
       name,
       through ?? log,
       onMessageConflict: onMessageConflict,
+      maxBatchBytes: maxBatchBytes,
     );
     open.add(device);
     return device;
@@ -538,6 +540,50 @@ void main() {
       await expectLater(a.sync.push(), throwsStateError);
       await a.sync.push();
       expect(log.length(await a.uidOf('stories', ids.story)), 1);
+    });
+
+    test('a round with more than a batch holds sends several', () async {
+      final a = await device('a', maxBatchBytes: 2000);
+      final ids = await story(a);
+      for (var i = 0; i < 40; i++) {
+        await a.insert('messages', {
+          'chapter_id': ids.chapter,
+          'content': 'Line $i ${'x' * 200}',
+          'order': i + 2.0,
+        });
+      }
+      await a.sync.push();
+
+      final scope = await a.uidOf('stories', ids.story);
+      final batches = await log.after(scope, 0);
+      expect(batches.length, greaterThan(3));
+      for (final logged in batches) {
+        final batch = RowBatch.decode(logged.bytes);
+        final size = batch.changes.fold(0, (n, c) => n + RowBatch.sizeOf(c));
+        expect(size, lessThanOrEqualTo(2000));
+      }
+      // The story comes first, so each part applies in order.
+      expect(
+        RowBatch.decode(batches.first.bytes).changes.first.table,
+        'stories',
+      );
+
+      final b = await device('b');
+      await b.sync.sync([scope]);
+      expect(await b.snapshot(), await a.snapshot());
+      expect(await b.value('SELECT count(*) FROM messages'), 41);
+    });
+
+    test('a change larger than a batch still goes, alone', () async {
+      final a = await device('a', maxBatchBytes: 100);
+      final ids = await story(a);
+      await a.sync.push();
+      await a.update('messages', ids.message, {'content': 'y' * 500});
+      await a.sync.push();
+      final scope = await a.uidOf('stories', ids.story);
+      expect(log.length(scope), greaterThan(1));
+      final last = RowBatch.decode((await log.after(scope, 0)).last.bytes);
+      expect(last.changes, hasLength(1));
     });
 
     test('ten edits to one message send one change', () async {
