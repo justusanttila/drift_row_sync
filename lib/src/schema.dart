@@ -57,6 +57,17 @@ const bookkeeping = [
       'bytes BLOB NOT NULL)',
 ];
 
+/// The uid a new row of [table] gets, the row named [row] in SQL: the
+/// table's own [SyncedTable.uidFrom] while no other row holds it, else a
+/// random UUIDv7.
+String uidFill(SyncedTable table, String row) {
+  final made = table.uidFor(row);
+  if (made == null) return sqlUuid;
+  return 'CASE WHEN ($made) IS NULL OR ($made) = \'\' OR EXISTS '
+      '(SELECT 1 FROM ${q(table.name)} WHERE ${q(table.uid)} = ($made)) '
+      'THEN $sqlUuid ELSE ($made) END';
+}
+
 /// The statements that make [table] record its writes: its uid filled on
 /// insert, and each write noted in the outbox unless pulled changes are
 /// being applied.
@@ -77,7 +88,7 @@ List<String> triggersFor(SyncedTable table) {
   ].join(' OR ');
   final fill = table.uid == table.key
       ? ''
-      : 'UPDATE $t SET $uid = $sqlUuid '
+      : 'UPDATE $t SET $uid = ${uidFill(table, 'NEW')} '
             'WHERE $key = NEW.$key AND $uid IS NULL; ';
   return [
     'DROP TRIGGER IF EXISTS ${q('sync_${name}_insert')}',
