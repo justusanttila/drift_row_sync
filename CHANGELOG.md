@@ -1,3 +1,15 @@
+## 0.1.4
+
+- `SyncedTable.uidFrom`: a table can make a new row's uid from what the row
+  holds (an SQL expression over `{row}`), so the same row written on two
+  devices on their own comes together as one row instead of failing the
+  round on the table's unique keys. A uid another row already holds falls
+  back to a random one.
+- A whole row written again after it was deleted (a book imported again)
+  comes back on every device. A tombstone used to keep it away for good,
+  so a re-created row with the same uid stayed on the device that made it.
+  Edits made without seeing the deletion still don't bring it back.
+
 ## 0.1.3
 
 - A round that has more for a scope than `maxBatchBytes` (3 MiB before

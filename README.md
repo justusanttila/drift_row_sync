@@ -23,7 +23,10 @@ ChapterAI that log seals each batch with the story's key and keeps it in
   UUIDv7 on insert and for older rows. Local integer keys and foreign keys
   stay as they are: references travel as the other row's uid and are
   turned back into local keys on arrival. A table keyed by a text uuid
-  already names that key as its uid.
+  already names that key as its uid. A table whose rows have a natural key
+  can make the uid from it instead (`uidFrom`, an SQL expression over the
+  row), so the same row written on two devices on their own (a book
+  imported on both) arrives as one row, not a clash with a unique key.
 - **Capture.** Triggers on each table write `(table, uid, op, changed
   columns)` into `sync_outbox` in the same transaction as the write, so
   every code path is caught. While pulled changes are written, the triggers
@@ -48,8 +51,9 @@ ChapterAI that log seals each batch with the story's key and keeps it in
     `onConflict` gets the lost value; ChapterAI keeps a lost message text as
     a variant. Only the device whose value lost is told, so the variant is
     made once.
-  - A deleted row leaves a tombstone, and no later change brings it back.
-    Rows it owns or that require it (a NOT NULL reference) go with it, even
+  - A deleted row leaves a tombstone, and no later edit brings it back.
+    Only the whole row written again after the deletion does (a book
+    deleted and imported again), on every device. Rows it owns or that require it (a NOT NULL reference) go with it, even
     ones another device added meanwhile, and other references to it are
     cleared.
   - A reference to a row this device doesn't have yet (a prompt in the

@@ -121,10 +121,24 @@ class RowSync {
         ['sync_${table.name}_insert'],
       );
       if (table.uid != table.key) {
-        await db.customStatement(
-          'UPDATE ${q(table.name)} SET ${q(table.uid)} = $sqlUuid '
-          'WHERE ${q(table.uid)} IS NULL',
-        );
+        if (table.uidFrom == null) {
+          await db.customStatement(
+            'UPDATE ${q(table.name)} SET ${q(table.uid)} = $sqlUuid '
+            'WHERE ${q(table.uid)} IS NULL',
+          );
+        } else {
+          // One row at a time, so each sees the uids given before it.
+          for (final row in await _select(
+            'SELECT ${q(table.key)} AS k FROM ${q(table.name)} '
+            'WHERE ${q(table.uid)} IS NULL ORDER BY ${q(table.key)}',
+          )) {
+            await db.customStatement(
+              'UPDATE ${q(table.name)} AS r0 SET ${q(table.uid)} = '
+              '${uidFill(table, 'r0')} WHERE ${q(table.key)} = ?',
+              [row.data['k']],
+            );
+          }
+        }
         await db.customStatement(
           'CREATE UNIQUE INDEX IF NOT EXISTS '
           '${q('sync_${table.name}_uid')} '
@@ -295,6 +309,12 @@ class RowSync {
           // Its owner isn't synced: it waits for it.
           kept.addAll(entry.seqs);
           continue;
+        }
+        // A row deleted here before and written again goes out whole, so
+        // it comes back on the other devices too.
+        if (await _buriedAt(name, uid) != null) {
+          await _unbury(name, uid);
+          entry.whole = true;
         }
         final known = await _scopeOfSynced(name, uid) != null;
         final columns = entry.whole || !known
@@ -472,7 +492,15 @@ class RowSync {
         }
         return true;
       case RowPut(:final fields):
-        if (buried != null) return true;
+        if (buried != null) {
+          // A whole row written after the deletion (a book imported again)
+          // brings it back; a late edit of the deleted row does not.
+          final revived =
+              table.columns.every(fields.containsKey) &&
+              fields.values.every((field) => field.clock > buried);
+          if (!revived) return true;
+          await _unbury(table.name, change.uid);
+        }
         return _put(table, change.uid, fields, scope, baseline, applied);
     }
   }
@@ -858,6 +886,11 @@ class RowSync {
       [table, uid],
     );
   }
+
+  Future<void> _unbury(String table, String uid) => db.customStatement(
+    'DELETE FROM sync_tombstones WHERE tbl = ? AND uid = ?',
+    [table, uid],
+  );
 
   Future<Map<String, Hlc>> _clocks(String table, String uid) async => {
     for (final row in await _select(

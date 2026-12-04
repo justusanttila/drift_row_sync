@@ -101,6 +101,7 @@ class SyncedTable {
     this.references = const {},
     this.merges = const {},
     this.onConflict,
+    this.uidFrom,
   });
 
   final String name;
@@ -127,6 +128,22 @@ class SyncedTable {
   /// so ChapterAI can keep a lost message text as a variant.
   final Future<void> Function(GeneratedDatabase db, RowConflict conflict)?
   onConflict;
+
+  /// How a new row's uid is made from what it holds, as an SQL expression
+  /// in which `{row}` stands for the row, such as
+  /// `{row}.book_id || '/' || {row}.number`. Without it a new row gets a
+  /// random UUIDv7.
+  ///
+  /// Two devices that write the same row on their own (the same book
+  /// imported on both) then give it the same uid, so it comes together as
+  /// one row instead of breaking the table's unique keys. A uid another row
+  /// here already holds, or an expression that comes out empty, falls back
+  /// to a random one. Re-creating a deleted row brings it back
+  /// ([RowSync] revives a whole row written after the deletion).
+  final String? uidFrom;
+
+  /// [uidFrom] for the row that SQL names [row], or null.
+  String? uidFor(String row) => uidFrom?.replaceAll('{row}', row);
 
   /// The column that ties the row to its owner, if any.
   String? get owner => switch (scope) {
