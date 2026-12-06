@@ -27,6 +27,11 @@ ChapterAI that log seals each batch with the story's key and keeps it in
   can make the uid from it instead (`uidFrom`, an SQL expression over the
   row), so the same row written on two devices on their own (a book
   imported on both) arrives as one row, not a clash with a unique key.
+- **Columns kept on the device for some rows.** `localWhen` names columns
+  whose value stays here for the rows an SQL condition picks (HonyakuAI's
+  web novel Japanese, which any device can download from the site again).
+  Their changes never go out; a new row arriving without them goes in with
+  the column's `fill`, and a row already here keeps its own value.
 - **Capture.** Triggers on each table write `(table, uid, op, changed
   columns)` into `sync_outbox` in the same transaction as the write, so
   every code path is caught. While pulled changes are written, the triggers
@@ -67,6 +72,9 @@ ChapterAI that log seals each batch with the story's key and keeps it in
 
   What the hooks write is captured like any local write and sent at the end
   of the round. Drift's streams hear about the changed tables.
+- **Letting go of a scope.** `forget(scope)` sends what waits for it, then
+  deletes its rows on this device only and forgets its log position, so a
+  later pull takes it whole again (a book a device no longer keeps).
 - **Baselines.** `baseline(scope)` packs a scope's rows, clocks and
   tombstones into one batch, so the log can be trimmed and a new device can
   `startFrom` it and the batches after.
@@ -81,6 +89,8 @@ ChapterAI that log seals each batch with the story's key and keeps it in
 - A single row change larger than `maxBatchBytes` still goes as a batch of
   its own, which the log may refuse: keep huge values out of synced
   columns. `baseline()` packs a whole scope into one batch.
+- A row that comes without a `localWhen` column waits in `sync_parked` on
+  builds before 0.1.5, which need every column of a new row.
 - A table only a newer build syncs is skipped by older builds; a change
   the batch format can't carry needs a new `rowBatchFormat`.
 

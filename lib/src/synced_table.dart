@@ -85,6 +85,22 @@ class AppliedChange {
   final String device;
 }
 
+/// A column that stays on the device for the rows [condition] picks: their
+/// value of it never goes out, and a new row arriving without it gets
+/// [fill]. HonyakuAI keeps a web novel's Japanese text this way, since any
+/// device can download it from the site again.
+class LocalWhen {
+  const LocalWhen(this.condition, {this.fill});
+
+  /// An SQL expression, true for the rows whose value stays here, in which
+  /// `{row}` stands for the row: `{row}.book_id LIKE 'syosetu-%'`.
+  final String condition;
+
+  /// The value a row that came without the column gets; it must fit the
+  /// column (a NOT NULL column needs one).
+  final Object? fill;
+}
+
 /// A table that syncs: its name and columns as SQL knows them, the columns
 /// that refer to other synced rows, and how its conflicts resolve.
 ///
@@ -102,6 +118,7 @@ class SyncedTable {
     this.merges = const {},
     this.onConflict,
     this.uidFrom,
+    this.localWhen = const {},
   });
 
   final String name;
@@ -141,6 +158,23 @@ class SyncedTable {
   /// to a random one. Re-creating a deleted row brings it back
   /// ([RowSync] revives a whole row written after the deletion).
   final String? uidFrom;
+
+  /// Columns that stay on the device for some rows, by column.
+  ///
+  /// A new row from another device may come without them, and goes in with
+  /// [LocalWhen.fill]; one that already is here keeps its own value. A
+  /// device that writes the column for such a row (fetching the text again)
+  /// sends nothing.
+  final Map<String, LocalWhen> localWhen;
+
+  /// Whether a new row can go in with [present] columns: every synced
+  /// column but those [localWhen] may leave out.
+  bool isWhole(Iterable<String> present) {
+    final have = present.toSet();
+    return columns.every(
+      (column) => have.contains(column) || localWhen.containsKey(column),
+    );
+  }
 
   /// [uidFrom] for the row that SQL names [row], or null.
   String? uidFor(String row) => uidFrom?.replaceAll('{row}', row);

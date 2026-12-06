@@ -180,6 +180,50 @@ class RowSync {
     await _send();
   });
 
+  /// Lets go of [scope] on this device: sends what waits for it, then
+  /// deletes its rows here without telling the other devices, and forgets
+  /// how far its log was read, so pulling it again later takes it whole.
+  /// For a book a device no longer keeps (HonyakuAI's "Remove download").
+  ///
+  /// Rows of other scopes that refer to these are left as they are; a
+  /// required reference stops the delete, so a scope others depend on can't
+  /// be let go of this way.
+  Future<void> forget(String scope) => _serial(() async {
+    await _stamp();
+    await _send();
+    await db.transaction(() async {
+      await db.customStatement(
+        'INSERT OR IGNORE INTO sync_applying (one) VALUES (1)',
+      );
+      for (final table in tables.reversed) {
+        await db.customStatement(
+          'DELETE FROM ${q(table.name)} WHERE ${q(table.uid)} IN '
+          '(SELECT uid FROM sync_rows WHERE tbl = ? AND scope = ?)',
+          [table.name, scope],
+        );
+      }
+      for (final bookkeeping in ['sync_clocks', 'sync_refs']) {
+        await db.customStatement(
+          'DELETE FROM $bookkeeping WHERE (tbl, uid) IN '
+          '(SELECT tbl, uid FROM sync_rows WHERE scope = ?)',
+          [scope],
+        );
+      }
+      for (final bookkeeping in [
+        'sync_rows',
+        'sync_tombstones',
+        'sync_parked',
+        'sync_scopes',
+      ]) {
+        await db.customStatement('DELETE FROM $bookkeeping WHERE scope = ?', [
+          scope,
+        ]);
+      }
+      await db.customStatement('DELETE FROM sync_applying');
+    });
+    db.notifyUpdates({for (final table in tables) TableUpdate(table.name)});
+  });
+
   /// The scopes this device holds rows of or has pulled.
   Future<List<String>> scopes() async => [
     for (final row in await _select(
@@ -212,14 +256,16 @@ class RowSync {
             ))
               ref.read<String>('col'): ref.read<String>('target'),
           };
+          final local = await _keptHere(table, uid);
           changes.add(
             RowPut(table.name, uid, {
               for (final column in table.columns)
-                column: FieldChange(
-                  waiting[column] ??
-                      await _outgoing(table, column, row.data[column]),
-                  clocks[column] ?? Hlc.zero(device),
-                ),
+                if (!local.contains(column))
+                  column: FieldChange(
+                    waiting[column] ??
+                        await _outgoing(table, column, row.data[column]),
+                    clocks[column] ?? Hlc.zero(device),
+                  ),
             }),
           );
         }
@@ -317,13 +363,17 @@ class RowSync {
           entry.whole = true;
         }
         final known = await _scopeOfSynced(name, uid) != null;
-        final columns = entry.whole || !known
-            ? table.columns
-            : [
-                for (final column in table.columns)
-                  if (entry.columns.contains(column)) column,
-              ];
-        if (columns.isEmpty) continue;
+        final local = await _keptHere(table, uid);
+        final columns = [
+          for (final column in table.columns)
+            if (!local.contains(column) &&
+                (entry.whole || !known || entry.columns.contains(column)))
+              column,
+        ];
+        if (columns.isEmpty) {
+          if (!known) await _remember(name, uid, scope);
+          continue;
+        }
         clock = clock.stamp(entry.at);
         final previous = await _clocks(name, uid);
         final fields = <String, FieldChange>{};
@@ -496,7 +546,7 @@ class RowSync {
           // A whole row written after the deletion (a book imported again)
           // brings it back; a late edit of the deleted row does not.
           final revived =
-              table.columns.every(fields.containsKey) &&
+              table.isWhole(fields.keys) &&
               fields.values.every((field) => field.clock > buried);
           if (!revived) return true;
           await _unbury(table.name, change.uid);
@@ -561,12 +611,18 @@ class RowSync {
       [uid],
     );
     if (existing.isEmpty) {
-      if (!table.columns.every(incoming.containsKey)) return false;
+      if (!table.isWhole(incoming.keys)) return false;
       final columns = [table.uid, ...table.columns];
       await db.customStatement(
         'INSERT INTO ${q(table.name)} (${columns.map(q).join(', ')}) '
         'VALUES (${List.filled(columns.length, '?').join(', ')})',
-        [uid, for (final column in table.columns) incoming[column]],
+        [
+          uid,
+          for (final column in table.columns)
+            incoming.containsKey(column)
+                ? incoming[column]
+                : table.localWhen[column]!.fill,
+        ],
       );
       for (final MapEntry(key: column, value: field) in fields.entries) {
         await _setClock(table.name, uid, column, field.clock);
@@ -694,6 +750,22 @@ class RowSync {
     applied.add(table, uid, AppliedKind.deleted, {
       '': FieldChange(null, clock),
     });
+  }
+
+  /// The [SyncedTable.localWhen] columns that stay here for row [uid].
+  Future<Set<String>> _keptHere(SyncedTable table, String uid) async {
+    if (table.localWhen.isEmpty) return const {};
+    final entries = table.localWhen.entries.toList();
+    final rows = await _select(
+      'SELECT ${[for (final (i, e) in entries.indexed) '(${e.value.condition.replaceAll('{row}', 'r0')}) AS w$i'].join(', ')} '
+      'FROM ${q(table.name)} AS r0 WHERE r0.${q(table.uid)} = ?',
+      [uid],
+    );
+    if (rows.isEmpty) return const {};
+    return {
+      for (final (i, e) in entries.indexed)
+        if (_isTrue(rows.single.data['w$i'])) e.key,
+    };
   }
 
   /// Whether [column] of [table] can't be empty.
