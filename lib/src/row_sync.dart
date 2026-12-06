@@ -891,6 +891,9 @@ class RowSync {
         return uid;
       case FixedScope(:final name):
         return name;
+      case UnderScope(:final column):
+        final owner = await _outgoing(table, column, row[column]);
+        return owner is String ? owner : null;
       case ViaScope(:final column):
         final owner = await _outgoing(table, column, row[column]);
         if (owner is! String) return null;

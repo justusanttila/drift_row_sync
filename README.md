@@ -72,6 +72,10 @@ ChapterAI that log seals each batch with the story's key and keeps it in
 
   What the hooks write is captured like any local write and sent at the end
   of the round. Drift's streams hear about the changed tables.
+- **Rows under another row's log.** `RowScope.under(column)` puts a row in
+  a log named by the uid of the row it references, while that row itself
+  may sit in another log: HonyakuAI's books are in the library's log, so
+  every device lists them, and each book's chapters in the book's own.
 - **Letting go of a scope.** `forget(scope)` sends what waits for it, then
   deletes its rows on this device only and forgets its log position, so a
   later pull takes it whole again (a book a device no longer keeps).

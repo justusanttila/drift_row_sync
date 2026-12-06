@@ -26,15 +26,14 @@ const _tables = [
   SyncedTable(
     'batches',
     columns: ['book_id', 'number', 'source', 'english'],
-    scope: RowScope.own(),
+    scope: RowScope.under('book_id'),
     references: {'book_id': 'books'},
     uidFrom: "{row}.book_id || '/' || {row}.number",
     localWhen: {'source': LocalWhen("{row}.book_id LIKE 'web-%'", fill: '')},
   ),
 ];
 
-/// Batches in a scope of their own would be one log each; a via scope
-/// needs its owner's, so a book's own scope is the book's id here.
+/// Each book in a log of its own, with its batches.
 const _bookTables = [
   SyncedTable('books', uid: 'id', columns: ['title'], scope: RowScope.own()),
   SyncedTable(
@@ -152,6 +151,28 @@ void main() {
     });
   });
 
+  group('a book\'s rows under the library', () {
+    test('go to the book\'s own log', () async {
+      final log = MemoryRowLog();
+      final a = await _Device.open('a', log, _tables);
+      await a.addBook('file-x');
+      await a.sync.sync(const []);
+      expect(log.length('library'), 1);
+      expect(log.length('file-x'), 1);
+
+      final b = await _Device.open('b', log, _tables);
+      await b.sync.sync(['library']);
+      expect(await b.rows('books'), 1);
+      expect(await b.rows('batches'), 0);
+
+      await a.run("DELETE FROM books WHERE id = 'file-x'");
+      await a.sync.sync(const []);
+      await b.sync.sync(['library', 'file-x']);
+      expect(await b.rows('books'), 0);
+      expect(await b.rows('batches'), 0);
+    });
+  });
+
   group('forgetting a scope', () {
     test('deletes its rows here only, and takes it whole again', () async {
       final log = MemoryRowLog();
@@ -159,16 +180,15 @@ void main() {
       final b = await _Device.open('b', log, _tables);
       await a.addBook('file-x');
       await a.sync.sync(const []);
-      await b.sync.sync(['library', 'file-x/1', 'file-x/2']);
+      await b.sync.sync(['library', 'file-x']);
       expect(await b.rows('batches'), 2);
 
       await b.run("UPDATE batches SET english = 'Night' WHERE number = 2");
-      await b.sync.forget('file-x/2');
-      await b.sync.forget('file-x/1');
+      await b.sync.forget('file-x');
       expect(await b.rows('batches'), 0);
       expect(await b.rows('books'), 1, reason: 'the library keeps the book');
 
-      await a.sync.sync(['file-x/2']);
+      await a.sync.sync(['file-x']);
       expect(await a.rows('batches'), 2, reason: 'nothing was deleted');
       final english = await a.db
           .customSelect('SELECT english FROM batches WHERE number = 2')
@@ -179,7 +199,7 @@ void main() {
         reason: 'what waited went out before',
       );
 
-      await b.sync.sync(['file-x/1', 'file-x/2']);
+      await b.sync.sync(['file-x']);
       expect(await b.rows('batches'), 2);
       expect(await b.sources('file-x'), ['夜 1', '夜 2']);
     });

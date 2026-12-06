@@ -14,6 +14,12 @@ sealed class RowScope {
 
   /// Every row goes to the one log [name] (the library).
   const factory RowScope.fixed(String name) = FixedScope;
+
+  /// The row belongs to the row that [column] references, as with
+  /// [RowScope.via], but goes to a log named by that row's uid rather than
+  /// to that row's own log: HonyakuAI's books are in the library's log, and
+  /// each book's chapters in a log of the book's own.
+  const factory RowScope.under(String column) = UnderScope;
 }
 
 class OwnScope extends RowScope {
@@ -24,6 +30,10 @@ class ViaScope extends RowScope {
   const ViaScope(this.column);
 
   final String column;
+}
+
+class UnderScope extends ViaScope {
+  const UnderScope(super.column);
 }
 
 class FixedScope extends RowScope {
