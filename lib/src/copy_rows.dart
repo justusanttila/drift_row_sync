@@ -5,13 +5,18 @@ import 'synced_table.dart';
 
 /// What [copyRowsFrom] did, by table.
 class CopiedRows {
-  const CopiedRows(this.inserted, this.skipped);
+  const CopiedRows(this.inserted, this.skipped, this.keys);
 
   /// Rows [copyRowsFrom] added.
   final Map<String, int> inserted;
 
   /// Rows the database had already, by uid, and kept as they were.
   final Map<String, int> skipped;
+
+  /// Each table's rows by their key in the other database, to their key in
+  /// this one: for the app's own tables that refer to synced rows and are
+  /// not synced themselves, copied after these.
+  final Map<String, Map<Object, Object>> keys;
 }
 
 /// Copies into [db] the rows of [tables] that the database attached to it
@@ -113,9 +118,8 @@ Future<CopiedRows> copyRowsFrom(
         }
         final mapped = keys[referenced]?[value];
         values.add(mapped);
-        if (mapped == null && !keys.containsKey(referenced)) {
-          waiting.add((column, referenced, value));
-        }
+        // A row of a table copied later, or of this one further on.
+        if (mapped == null) waiting.add((column, referenced, value));
       }
       // The uid is the key where the table has no other.
       final names = [table.uid, ...columns].map(q).join(', ');
@@ -153,5 +157,5 @@ Future<CopiedRows> copyRowsFrom(
       variables: [Variable<Object>(mapped), Variable<Object>(key)],
     );
   }
-  return CopiedRows(inserted, skipped);
+  return CopiedRows(inserted, skipped, keys);
 });

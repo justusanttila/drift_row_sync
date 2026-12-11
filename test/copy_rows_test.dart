@@ -173,4 +173,53 @@ void main() {
       await db.close();
     },
   );
+
+  test(
+    'a row referring to one further on in its own table gets its key',
+    () async {
+      const nodes = [
+        SyncedTable(
+          'nodes',
+          columns: ['name', 'parent_id'],
+          scope: RowScope.fixed('all'),
+          references: {'parent_id': 'nodes'},
+        ),
+      ];
+      Future<_FileDatabase> make(String name) async {
+        final db = _FileDatabase(File('${dir.path}/$name.db'));
+        await db.customStatement(
+          'CREATE TABLE nodes (id INTEGER PRIMARY KEY AUTOINCREMENT, '
+          'uid TEXT, name TEXT NOT NULL, parent_id INTEGER)',
+        );
+        return db;
+      }
+
+      final from = await make('from');
+      await from.customStatement(
+        "INSERT INTO nodes (id, name, parent_id) VALUES (1, 'child', 2), "
+        "(2, 'parent', NULL)",
+      );
+      await from.close();
+      final db = await make('into');
+      await db.customStatement("INSERT INTO nodes (name) VALUES ('mine')");
+      await db.customStatement('ATTACH DATABASE ? AS incoming', [
+        '${dir.path}/from.db',
+      ]);
+      final copied = await copyRowsFrom(db, nodes, alias: 'incoming');
+      await db.customStatement('DETACH DATABASE incoming');
+      final byName = {
+        for (final row in await rows(
+          db,
+          'SELECT id, name, parent_id FROM nodes',
+        ))
+          row['name']: row,
+      };
+      expect(byName['child']!['parent_id'], byName['parent']!['id']);
+      expect(copied.keys['nodes'], {
+        1: byName['child']!['id'],
+        2: byName['parent']!['id'],
+      });
+      await db.close();
+    },
+  );
 }
