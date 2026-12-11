@@ -10,6 +10,7 @@ export 'src/batch.dart'
         FieldChange,
         RowBatchFormatException,
         rowBatchFormat;
+export 'src/copy_rows.dart';
 export 'src/hlc.dart';
 export 'src/row_log.dart';
 export 'src/row_sync.dart';
