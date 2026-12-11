@@ -127,6 +127,16 @@ await sync.sync(storyUids);
 
 `lib/testing/memory_row_log.dart` is an in-memory log for apps' tests.
 
+### Merging another database
+
+`copyRowsFrom(db, tables, alias: 'incoming')` copies into `db` the rows of
+the database attached as `incoming` that `db` lacks, as if another device
+had sent them: a row with a uid `db` has stays as it is, a new row gets a
+key of `db`'s own and its references the keys their rows have in `db`.
+They are written as local writes, so the next round sends them. Apps with a
+database per account use it to merge the one made signed out into an
+account's.
+
 ## Tests
 
 `dart test` runs them on in-memory SQLite. `test/convergence_test.dart`
