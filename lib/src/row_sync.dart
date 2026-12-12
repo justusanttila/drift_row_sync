@@ -339,6 +339,21 @@ class RowSync {
       }
     }
 
+    // Each row's change takes its clock in the order the edits were made,
+    // not the order the tables go out in. Otherwise a row edited offline,
+    // then another row of an earlier table edited later, would give the
+    // first edit the later time, and it would win over what another device
+    // wrote in between.
+    final byTime = pending.values.toList()
+      ..sort(
+        (x, y) => x.at != y.at
+            ? x.at.compareTo(y.at)
+            : x.seqs.first.compareTo(y.seqs.first),
+      );
+    for (final entry in byTime) {
+      clock = entry.clock = clock.stamp(entry.at);
+    }
+
     final batches = <String, List<RowChange>>{};
     final kept = <int>{};
     for (final table in tables) {
@@ -374,16 +389,15 @@ class RowSync {
           if (!known) await _remember(name, uid, scope);
           continue;
         }
-        clock = clock.stamp(entry.at);
         final previous = await _clocks(name, uid);
         final fields = <String, FieldChange>{};
         for (final column in columns) {
           fields[column] = FieldChange(
             await _outgoing(table, column, row[column]),
-            clock,
+            entry.clock,
             previous[column],
           );
-          await _setClock(name, uid, column, clock);
+          await _setClock(name, uid, column, entry.clock);
         }
         // What was written here replaces a reference still waiting.
         await _await(name, uid, const {}, columns);
@@ -396,9 +410,8 @@ class RowSync {
         if (name != table.name || !entry.deleted) continue;
         final scope = await _scopeOfSynced(name, uid);
         if (scope == null) continue;
-        clock = clock.stamp(entry.at);
-        await _bury(name, uid, scope, clock);
-        (batches[scope] ??= []).add(RowDelete(name, uid, clock));
+        await _bury(name, uid, scope, entry.clock);
+        (batches[scope] ??= []).add(RowDelete(name, uid, entry.clock));
       }
     }
 
@@ -1032,6 +1045,9 @@ class _Pending {
   int at = 0;
   bool whole = false;
   bool deleted = false;
+
+  /// The clock its change goes out with, given in the order of [at].
+  late Hlc clock;
 }
 
 /// What applying pulled batches did.

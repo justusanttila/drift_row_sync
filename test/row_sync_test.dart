@@ -271,6 +271,31 @@ void main() {
       expect(await b.snapshot(), await a.snapshot());
     });
 
+    test('an offline edit keeps the time it was made, though the device '
+        'wrote elsewhere later', () async {
+      final a = await device('a');
+      final b = await device('b');
+      final ids = await story(a);
+      final scope = await a.uidOf('stories', ids.story);
+      await settle([a, b], [scope]);
+      final onB = (await b.idOf('messages', await a.uidOf('messages', 1)))!;
+
+      // b, offline, edits the message first, a edits it later, and only
+      // then b renames the story (a table synced before messages).
+      await b.update('messages', onB, {'content': 'From b'});
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      await a.update('messages', ids.message, {'content': 'From a'});
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      await b.update('stories', 1, {'title': 'Dawn'});
+      await settle([a, b], [scope]);
+
+      for (final device in [a, b]) {
+        final message = (await device.rows('messages')).single;
+        expect(message['content'], 'From a', reason: device.name);
+        expect((await device.rows('stories')).single['title'], 'Dawn');
+      }
+    });
+
     test('a suggestion once used stays used', () async {
       final a = await device('a');
       final b = await device('b');

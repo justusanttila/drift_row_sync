@@ -1,3 +1,12 @@
+## Unreleased
+
+- An edit keeps the time it was made when its round stamps it. A round used
+  to hand out clocks in the order the tables go out, so a row edited
+  offline took the time of a later edit to a row of an earlier table (a
+  book opened after a passage was translated) and won over what another
+  device wrote in between: the same book imported on two devices lost the
+  first device's translation.
+
 ## 0.1.4
 
 - `SyncedTable.uidFrom`: a table can make a new row's uid from what the row
