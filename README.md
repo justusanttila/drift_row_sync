@@ -58,9 +58,19 @@ ChapterAI that log seals each batch with the story's key and keeps it in
     made once.
   - A deleted row leaves a tombstone, and no later edit brings it back.
     Only the whole row written again after the deletion does (a book
-    deleted and imported again), on every device. Rows it owns or that require it (a NOT NULL reference) go with it, even
-    ones another device added meanwhile, and other references to it are
-    cleared.
+    deleted and imported again), on every device. Rows it owns or that
+    require it (a NOT NULL reference) go with it, even ones another device
+    added meanwhile, and other references to it are cleared.
+  - A table with `keptByLaterEdits` turns that round for its rows: a
+    deletion doesn't take a row that it, or anything that would go with
+    it, changed after (by clock). The device that finds such a change keeps
+    them all and sends them whole again, which brings them back where they
+    were deleted. ChapterAI keeps a story someone went on writing on
+    another device after it was deleted on this one; edits made before the
+    deletion still go with it.
+    `deletedElsewhere` applies the same rule to a deletion the log no
+    longer holds (the server dropped a deleted story's log), known only by
+    its time.
   - A reference to a row this device doesn't have yet (a prompt in the
     library, pulled after the story) leaves an optional column empty until
     that row comes (`sync_refs`), so rows that refer to each other can't

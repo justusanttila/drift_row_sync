@@ -40,6 +40,12 @@ const bookkeeping = [
       'hlc TEXT NOT NULL, PRIMARY KEY (tbl, uid)) WITHOUT ROWID',
   'CREATE INDEX IF NOT EXISTS sync_tombstones_scope '
       'ON sync_tombstones (scope)',
+  // Rows another device deleted that stayed, as they changed after it, and
+  // this device's clock when it kept them: rows stamped before that which
+  // come for them later go out again.
+  'CREATE TABLE IF NOT EXISTS sync_spared ('
+      'tbl TEXT NOT NULL, uid TEXT NOT NULL, hlc TEXT NOT NULL, '
+      'PRIMARY KEY (tbl, uid)) WITHOUT ROWID',
   // Stamped batches, until the log has them.
   'CREATE TABLE IF NOT EXISTS sync_pending ('
       'seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, '

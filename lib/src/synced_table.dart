@@ -129,6 +129,7 @@ class SyncedTable {
     this.onConflict,
     this.uidFrom,
     this.localWhen = const {},
+    this.keptByLaterEdits = false,
   });
 
   final String name;
@@ -176,6 +177,16 @@ class SyncedTable {
   /// device that writes the column for such a row (fetching the text again)
   /// sends nothing.
   final Map<String, LocalWhen> localWhen;
+
+  /// Whether a deletion from another device spares a row that was changed
+  /// after it, here or on a device this one has heard from: the row itself
+  /// or any row that would go with it (a story whose chapter someone went
+  /// on writing after another device deleted the story).
+  ///
+  /// The row and everything that goes with it then stay, and go out whole
+  /// again, so they come back on the devices that deleted them. A deletion
+  /// made after every change still takes it all.
+  final bool keptByLaterEdits;
 
   /// Whether a new row can go in with [present] columns: every synced
   /// column but those [localWhen] may leave out.
