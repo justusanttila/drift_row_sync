@@ -676,8 +676,10 @@ class RowSync {
       }
     }
 
+    // The key named apart from the rest, for a table keyed by its rowid.
     final existing = await _select(
-      'SELECT * FROM ${q(table.name)} WHERE ${q(table.uid)} = ?',
+      'SELECT *, ${q(table.key)} AS sync_key FROM ${q(table.name)} '
+      'WHERE ${q(table.uid)} = ?',
       [uid],
     );
     if (existing.isEmpty) {
@@ -737,7 +739,7 @@ class RowSync {
               RowConflict(
                 table: table.name,
                 uid: uid,
-                key: row[table.key]! as Object,
+                key: row['sync_key']! as Object,
                 column: column,
                 lost: current,
                 kept: value,
