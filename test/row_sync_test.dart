@@ -28,12 +28,14 @@ void main() {
     Future<void> Function(Device device, RowConflict conflict)?
     onMessageConflict,
     int maxBatchBytes = RowSync.defaultMaxBatchBytes,
+    Set<String> keptByLaterEdits = const {},
   }) async {
     final device = await Device.open(
       name,
       through ?? log,
       onMessageConflict: onMessageConflict,
       maxBatchBytes: maxBatchBytes,
+      keptByLaterEdits: keptByLaterEdits,
     );
     open.add(device);
     return device;
@@ -271,6 +273,31 @@ void main() {
       expect(await b.snapshot(), await a.snapshot());
     });
 
+    test('an offline edit keeps the time it was made, though the device '
+        'wrote elsewhere later', () async {
+      final a = await device('a');
+      final b = await device('b');
+      final ids = await story(a);
+      final scope = await a.uidOf('stories', ids.story);
+      await settle([a, b], [scope]);
+      final onB = (await b.idOf('messages', await a.uidOf('messages', 1)))!;
+
+      // b, offline, edits the message first, a edits it later, and only
+      // then b renames the story (a table synced before messages).
+      await b.update('messages', onB, {'content': 'From b'});
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      await a.update('messages', ids.message, {'content': 'From a'});
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      await b.update('stories', 1, {'title': 'Dawn'});
+      await settle([a, b], [scope]);
+
+      for (final device in [a, b]) {
+        final message = (await device.rows('messages')).single;
+        expect(message['content'], 'From a', reason: device.name);
+        expect((await device.rows('stories')).single['title'], 'Dawn');
+      }
+    });
+
     test('a suggestion once used stays used', () async {
       final a = await device('a');
       final b = await device('b');
@@ -477,6 +504,174 @@ void main() {
         }
       },
     );
+  });
+
+  group('edits after a deletion', () {
+    const kept = {'stories', 'chapters'};
+
+    /// a deletes the story while b is offline; b edits its message before
+    /// or after that, then comes back.
+    Future<List<Device>> deleteWhileOffline({
+      required bool editAfter,
+      Device? third,
+    }) async {
+      final offline = LossyLog(log);
+      final a = await device('a', keptByLaterEdits: kept);
+      final b = await device('b', through: offline, keptByLaterEdits: kept);
+      final ids = await story(a);
+      final scope = await a.uidOf('stories', ids.story);
+      await settle([a, b], [scope]);
+
+      offline.offline = true;
+      final onB = (await b.rows('messages')).single['id']!;
+      Future<void> edit() async {
+        await b.update('messages', onB, {'content': 'Went on'});
+        await Future<void>.delayed(const Duration(milliseconds: 5));
+      }
+
+      if (!editAfter) await edit();
+      await a.delete('messages', ids.message);
+      await a.delete('chapters', ids.chapter);
+      await a.delete('stories', ids.story);
+      await a.sync.push();
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      if (editAfter) await edit();
+      offline.offline = false;
+      await settle([b, a], [scope]);
+      return [a, b];
+    }
+
+    test('a story deleted on one device comes back with what another '
+        'wrote in it after', () async {
+      final devices = await deleteWhileOffline(editAfter: true);
+      for (final device in devices) {
+        expect(await device.rows('stories'), hasLength(1), reason: device.name);
+        expect(await device.rows('chapters'), hasLength(1));
+        expect((await device.rows('messages')).single['content'], 'Went on');
+      }
+      expect(await devices[0].snapshot(), await devices[1].snapshot());
+    });
+
+    test('edits made before the deletion do not keep it', () async {
+      final devices = await deleteWhileOffline(editAfter: false);
+      for (final device in devices) {
+        expect(await device.rows('stories'), isEmpty, reason: device.name);
+        expect(await device.rows('chapters'), isEmpty);
+        expect(await device.rows('messages'), isEmpty);
+      }
+    });
+
+    test('a chapter comes back whole when a message is added after its '
+        'deletion, on a device that had seen the deletion of others', () async {
+      final offline = LossyLog(log);
+      final a = await device('a', keptByLaterEdits: kept);
+      final b = await device('b', through: offline, keptByLaterEdits: kept);
+      final c = await device('c', keptByLaterEdits: kept);
+      final ids = await story(a);
+      await a.insert('messages', {
+        'chapter_id': ids.chapter,
+        'content': 'Twice',
+        'order': 2.0,
+      });
+      final scope = await a.uidOf('stories', ids.story);
+      await settle([a, b, c], [scope]);
+
+      offline.offline = true;
+      await a.delete('messages', ids.message);
+      await a.delete('messages', ids.message + 1);
+      await a.delete('chapters', ids.chapter);
+      await a.sync.sync([scope]);
+      await c.sync.sync([scope]);
+      expect(await c.rows('chapters'), isEmpty);
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      final chapter = (await b.rows('chapters')).single['id']!;
+      await b.insert('messages', {
+        'chapter_id': chapter,
+        'content': 'Thrice',
+        'order': 3.0,
+      });
+      offline.offline = false;
+      await settle([b, a, c], [scope]);
+
+      for (final device in [a, b, c]) {
+        expect(
+          [for (final m in await device.rows('messages')) m['content']],
+          unorderedEquals(['Once', 'Twice', 'Thrice']),
+          reason: device.name,
+        );
+        expect(await device.rows('chapters'), hasLength(1));
+      }
+      expect(await b.snapshot(), await a.snapshot());
+      expect(await c.snapshot(), await a.snapshot());
+    });
+
+    test('a deletion known only by its time takes a story not written '
+        'in since', () async {
+      final a = await device('a', keptByLaterEdits: kept);
+      final ids = await story(a);
+      final scope = await a.uidOf('stories', ids.story);
+      await a.sync.sync([scope]);
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+
+      final stays = await a.sync.deletedElsewhere(
+        'stories',
+        scope,
+        DateTime.now(),
+      );
+      expect(stays, isFalse);
+      expect(await a.rows('stories'), isEmpty);
+      expect(await a.rows('messages'), isEmpty);
+    });
+
+    test('a deletion known only by its time keeps a story written in '
+        'after it, and sends it back', () async {
+      final a = await device('a', keptByLaterEdits: kept);
+      final b = await device('b', keptByLaterEdits: kept);
+      final ids = await story(a);
+      final scope = await a.uidOf('stories', ids.story);
+      await settle([a, b], [scope]);
+
+      final deletedAt = DateTime.now();
+      final onB = (await b.rows('stories')).single['id']!;
+      await b.db.customStatement('DELETE FROM messages');
+      await b.db.customStatement('DELETE FROM chapters');
+      await b.delete('stories', onB);
+      await b.sync.push();
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      await a.update('messages', ids.message, {'content': 'Went on'});
+
+      expect(
+        await a.sync.deletedElsewhere('stories', scope, deletedAt),
+        isTrue,
+      );
+      await settle([a, b], [scope]);
+      for (final device in [a, b]) {
+        expect(await device.rows('stories'), hasLength(1), reason: device.name);
+        expect((await device.rows('messages')).single['content'], 'Went on');
+      }
+      expect(await b.snapshot(), await a.snapshot());
+    });
+
+    test('a table that has not opted in stays deleted', () async {
+      final offline = LossyLog(log);
+      final a = await device('a', keptByLaterEdits: kept);
+      final b = await device('b', through: offline, keptByLaterEdits: kept);
+      final ids = await story(a);
+      final scope = await a.uidOf('stories', ids.story);
+      await settle([a, b], [scope]);
+
+      offline.offline = true;
+      await a.delete('messages', ids.message);
+      await a.sync.push();
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+      final onB = (await b.rows('messages')).single['id']!;
+      await b.update('messages', onB, {'content': 'Went on'});
+      offline.offline = false;
+      await settle([b, a], [scope]);
+      for (final device in [a, b]) {
+        expect(await device.rows('messages'), isEmpty);
+      }
+    });
   });
 
   group('required references', () {

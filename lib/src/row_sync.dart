@@ -60,6 +60,8 @@ class RowSync {
 
   final GeneratedDatabase db;
 
+  late final _revivable = tables.any((table) => table.keptByLaterEdits);
+
   /// Owners before the rows they own.
   final List<SyncedTable> tables;
   final String device;
@@ -180,6 +182,30 @@ class RowSync {
     await _send();
   });
 
+  /// Applies a deletion this device can no longer read from the log: the
+  /// row [uid] of [table], deleted on another device at [at] (the server
+  /// dropped a deleted story's log, and says only when). It goes as a
+  /// deletion pulled from the log would, with all that goes with it, unless
+  /// [SyncedTable.keptByLaterEdits] spares it for a change made after [at]:
+  /// then it goes out whole again. Returns whether the row is still here.
+  Future<bool> deletedElsewhere(String table, String uid, DateTime at) =>
+      _serial(() async {
+        final scope = await _scopeOfSynced(table, uid);
+        if (scope == null) return false;
+        await _apply(scope, [
+          RowBatch(
+            id: _newId(),
+            scope: scope,
+            device: '',
+            changes: [
+              RowDelete(table, uid, Hlc(at.millisecondsSinceEpoch, 0, '')),
+            ],
+          ),
+        ], await _position(scope));
+        await _stamp();
+        return await _scopeOfSynced(table, uid) != null;
+      });
+
   /// Lets go of [scope] on this device: sends what waits for it, then
   /// deletes its rows here without telling the other devices, and forgets
   /// how far its log was read, so pulling it again later takes it whole.
@@ -202,7 +228,7 @@ class RowSync {
           [table.name, scope],
         );
       }
-      for (final bookkeeping in ['sync_clocks', 'sync_refs']) {
+      for (final bookkeeping in ['sync_clocks', 'sync_refs', 'sync_spared']) {
         await db.customStatement(
           'DELETE FROM $bookkeeping WHERE (tbl, uid) IN '
           '(SELECT tbl, uid FROM sync_rows WHERE scope = ?)',
@@ -339,6 +365,21 @@ class RowSync {
       }
     }
 
+    // Each row's change takes its clock in the order the edits were made,
+    // not the order the tables go out in. Otherwise a row edited offline,
+    // then another row of an earlier table edited later, would give the
+    // first edit the later time, and it would win over what another device
+    // wrote in between.
+    final byTime = pending.values.toList()
+      ..sort(
+        (x, y) => x.at != y.at
+            ? x.at.compareTo(y.at)
+            : x.seqs.first.compareTo(y.seqs.first),
+      );
+    for (final entry in byTime) {
+      clock = entry.clock = clock.stamp(entry.at);
+    }
+
     final batches = <String, List<RowChange>>{};
     final kept = <int>{};
     for (final table in tables) {
@@ -374,16 +415,15 @@ class RowSync {
           if (!known) await _remember(name, uid, scope);
           continue;
         }
-        clock = clock.stamp(entry.at);
         final previous = await _clocks(name, uid);
         final fields = <String, FieldChange>{};
         for (final column in columns) {
           fields[column] = FieldChange(
             await _outgoing(table, column, row[column]),
-            clock,
+            entry.clock,
             previous[column],
           );
-          await _setClock(name, uid, column, clock);
+          await _setClock(name, uid, column, entry.clock);
         }
         // What was written here replaces a reference still waiting.
         await _await(name, uid, const {}, columns);
@@ -396,9 +436,8 @@ class RowSync {
         if (name != table.name || !entry.deleted) continue;
         final scope = await _scopeOfSynced(name, uid);
         if (scope == null) continue;
-        clock = clock.stamp(entry.at);
-        await _bury(name, uid, scope, clock);
-        (batches[scope] ??= []).add(RowDelete(name, uid, clock));
+        await _bury(name, uid, scope, entry.clock);
+        (batches[scope] ??= []).add(RowDelete(name, uid, entry.clock));
       }
     }
 
@@ -475,6 +514,7 @@ class RowSync {
         'INSERT OR IGNORE INTO sync_applying (one) VALUES (1)',
       );
       var clock = await _clock();
+      await _spare(batches, applied);
       for (final batch in batches) {
         for (final change in batch.changes) {
           clock = switch (change) {
@@ -490,6 +530,11 @@ class RowSync {
         }
       }
       await _retryParked(applied);
+      // Rows that come for spared rows later and were stamped before this
+      // clock may have been dropped where the deletion was applied.
+      for (final (table, uid) in applied.remember) {
+        await _rememberSpared(table, uid, clock);
+      }
       await _saveClock(clock);
       await db.customStatement(
         'INSERT INTO sync_scopes (scope, position) VALUES (?, ?) '
@@ -498,6 +543,13 @@ class RowSync {
         [scope, position],
       );
       await db.customStatement('DELETE FROM sync_applying');
+      for (final (table, uid) in applied.resend) {
+        await db.customStatement(
+          'INSERT INTO sync_outbox (tbl, uid, op, cols, at) '
+          "VALUES (?, ?, 'put', '*', $sqlNow)",
+          [table, uid],
+        );
+      }
       for (final (table, uid, column) in applied.reassert) {
         await db.customStatement(
           'INSERT INTO sync_outbox (tbl, uid, op, cols, at) '
@@ -508,11 +560,25 @@ class RowSync {
 
       for (final (table, conflict) in applied.conflicts) {
         // A row deleted later in the same round has nothing to keep.
+        // One deleted and brought back in it has a new key.
         final rows = await _select(
-          'SELECT 1 FROM ${q(table.name)} WHERE ${q(table.uid)} = ?',
+          'SELECT ${q(table.key)} AS k FROM ${q(table.name)} '
+          'WHERE ${q(table.uid)} = ?',
           [conflict.uid],
         );
-        if (rows.isNotEmpty) await table.onConflict?.call(db, conflict);
+        if (rows.isEmpty) continue;
+        await table.onConflict?.call(
+          db,
+          RowConflict(
+            table: conflict.table,
+            uid: conflict.uid,
+            key: rows.single.data['k']! as Object,
+            column: conflict.column,
+            lost: conflict.lost,
+            kept: conflict.kept,
+            keptBy: conflict.keptBy,
+          ),
+        );
       }
       if (applied.changes.isNotEmpty) {
         await onApplied?.call(db, applied.changes);
@@ -537,6 +603,13 @@ class RowSync {
     final buried = await _buriedAt(table.name, change.uid);
     switch (change) {
       case RowDelete(:final clock):
+        // A deletion older than the edit that spared the row passes it by;
+        // one made after that edit takes it.
+        if (applied.spared[(table.name, change.uid)] case final kept?
+            when kept > clock) {
+          applied.remember.add((table.name, change.uid));
+          return true;
+        }
         if (buried == null || clock > buried) {
           await _delete(table, change.uid, clock, scope, applied);
         }
@@ -587,27 +660,26 @@ class RowSync {
       );
       if (rows.isNotEmpty) {
         incoming[column] = rows.single.data['k'];
-      } else if (await _buriedAt(target, value as String) == null) {
-        // A row can't be without its owner, nor a required reference; an
-        // optional one is filled in later, so two rows that refer to each
-        // other (a branch's first message, that message's branch) can't
-        // wait on each other for ever.
-        if (column == table.owner || await _required(table, column)) {
-          return false;
-        }
-        incoming[column] = null;
-        waiting[column] = value;
       } else if (column == table.owner || await _required(table, column)) {
-        // A row it can't be without was deleted: it goes too.
+        // A row can't be without its owner, nor a required reference: it
+        // waits for it, or goes too when that row was deleted.
+        if (await _buriedAt(target, value as String) == null) return false;
         await _delete(table, uid, field.clock, scope, applied);
         return true;
       } else {
+        // An optional one is filled in later, so two rows that refer to
+        // each other (a branch's first message, that message's branch)
+        // can't wait on each other for ever. A deleted row may yet come
+        // back, sent again by a device that kept it.
         incoming[column] = null;
+        waiting[column] = value as String;
       }
     }
 
+    // The key named apart from the rest, for a table keyed by its rowid.
     final existing = await _select(
-      'SELECT * FROM ${q(table.name)} WHERE ${q(table.uid)} = ?',
+      'SELECT *, ${q(table.key)} AS sync_key FROM ${q(table.name)} '
+      'WHERE ${q(table.uid)} = ?',
       [uid],
     );
     if (existing.isEmpty) {
@@ -629,6 +701,7 @@ class RowSync {
       }
       await _remember(table.name, uid, scope);
       await _await(table.name, uid, waiting, incoming.keys);
+      await _spareLate(table, uid, incoming, fields, applied);
       applied.add(table, uid, AppliedKind.inserted, fields);
       return true;
     }
@@ -666,7 +739,7 @@ class RowSync {
               RowConflict(
                 table: table.name,
                 uid: uid,
-                key: row[table.key]! as Object,
+                key: row['sync_key']! as Object,
                 column: column,
                 lost: current,
                 kept: value,
@@ -689,6 +762,149 @@ class RowSync {
     );
     applied.add(table, uid, AppliedKind.updated, fields);
     return true;
+  }
+
+  /// Finds the rows the deletions in [batches] would take though they were
+  /// changed after them ([SyncedTable.keptByLaterEdits]), with all that
+  /// goes with them, and notes them in [applied] to stay and go out whole.
+  Future<void> _spare(List<RowBatch> batches, _Applied applied) async {
+    for (final batch in batches) {
+      for (final change in batch.changes) {
+        if (change is! RowDelete) continue;
+        final table = _byName[change.table];
+        if (table == null || !table.keptByLaterEdits) continue;
+        final family = <(String, String)>{};
+        await _family(table, change.uid, family);
+        Hlc? latest;
+        for (final (name, uid) in family) {
+          final rows = await _select(
+            'SELECT max(hlc) AS latest FROM sync_clocks '
+            'WHERE tbl = ? AND uid = ?',
+            [name, uid],
+          );
+          if (rows.single.data['latest'] case final String text) {
+            final clock = Hlc.parse(text);
+            if (latest == null || clock > latest) latest = clock;
+          }
+        }
+        if (latest == null || !(latest > change.clock)) continue;
+        for (final row in family) {
+          final kept = applied.spared[row];
+          if (kept == null || latest > kept) applied.spared[row] = latest;
+          applied.remember.add(row);
+        }
+        applied.resend.addAll(family);
+        // Devices that deleted them cleared the references other rows hold
+        // to them (a branch's first message): those go out again too, so
+        // the references come back with the rows.
+        applied.resend.addAll(await _referrers(family));
+      }
+    }
+  }
+
+  Future<void> _rememberSpared(String table, String uid, Hlc clock) =>
+      db.customStatement(
+        'INSERT INTO sync_spared (tbl, uid, hlc) VALUES (?, ?, ?) '
+        'ON CONFLICT (tbl, uid) DO UPDATE SET hlc = max(hlc, excluded.hlc)',
+        [table, uid, '$clock'],
+      );
+
+  /// A new row from another device that belongs to a row spared here: the
+  /// devices that deleted it may have dropped it with its owner, unless it
+  /// was made after the owner went out again. It goes out whole too, and
+  /// rows that come for it later are seen to the same way.
+  Future<void> _spareLate(
+    SyncedTable table,
+    String uid,
+    Map<String, Object?> incoming,
+    Map<String, FieldChange> fields,
+    _Applied applied,
+  ) async {
+    for (final MapEntry(key: column, value: target)
+        in table.references.entries) {
+      final key = incoming[column];
+      if (key == null) continue;
+      if (column != table.owner && !await _required(table, column)) continue;
+      final other = _byName[target]!;
+      final rows = await _select(
+        'SELECT t.${q(other.uid)} AS u, s.hlc FROM ${q(target)} t '
+        'LEFT JOIN sync_spared s ON s.tbl = ? AND s.uid = t.${q(other.uid)} '
+        'WHERE t.${q(other.key)} = ?',
+        [target, key],
+      );
+      if (rows.isEmpty) continue;
+      final owner = (target, rows.single.read<String>('u'));
+      final sentAt = rows.single.data['hlc'];
+      // An owner spared in this round goes out after it, so all that came
+      // for it in the round does.
+      final late =
+          applied.remember.contains(owner) ||
+          (sentAt is String &&
+              fields.values.any((field) => !(field.clock > Hlc.parse(sentAt))));
+      if (!late) continue;
+      applied.resend.add((table.name, uid));
+      applied.remember.add((table.name, uid));
+      return;
+    }
+  }
+
+  /// The rows that refer to [rows] through a reference they can be without.
+  Future<Set<(String, String)>> _referrers(Set<(String, String)> rows) async {
+    final found = <(String, String)>{};
+    for (final (name, uid) in rows) {
+      final table = _byName[name]!;
+      for (final other in tables) {
+        for (final MapEntry(key: column, value: target)
+            in other.references.entries) {
+          if (target != name || column == other.owner) continue;
+          if (await _required(other, column)) continue;
+          for (final row in await _select(
+            'SELECT o.${q(other.uid)} AS u FROM ${q(other.name)} o '
+            'JOIN ${q(name)} t ON o.${q(column)} = t.${q(table.key)} '
+            'WHERE t.${q(table.uid)} = ?',
+            [uid],
+          )) {
+            if (row.data['u'] case final String referrer) {
+              found.add((other.name, referrer));
+            }
+          }
+        }
+      }
+    }
+    return found;
+  }
+
+  /// Adds the row [uid] of [table], if it is here, and the rows that would
+  /// go with it to [into].
+  Future<void> _family(
+    SyncedTable table,
+    String uid,
+    Set<(String, String)> into,
+  ) async {
+    final rows = await _select(
+      'SELECT ${q(table.key)} AS k FROM ${q(table.name)} '
+      'WHERE ${q(table.uid)} = ?',
+      [uid],
+    );
+    if (rows.isEmpty || !into.add((table.name, uid))) return;
+    final key = rows.single.data['k'];
+    for (final other in tables) {
+      for (final MapEntry(key: column, value: target)
+          in other.references.entries) {
+        if (target != table.name) continue;
+        if (column != other.owner && !await _required(other, column)) {
+          continue;
+        }
+        for (final child in await _select(
+          'SELECT ${q(other.uid)} AS u FROM ${q(other.name)} '
+          'WHERE ${q(column)} = ?',
+          [key],
+        )) {
+          final childUid = child.data['u'];
+          if (childUid is String) await _family(other, childUid, into);
+        }
+      }
+    }
   }
 
   /// Deletes a row another device deleted, and the rows it owns or that
@@ -734,6 +950,15 @@ class RowSync {
             [key],
           );
         } else {
+          if (_revivable) {
+            // The row may come back: the reference waits for it then.
+            await db.customStatement(
+              'INSERT OR REPLACE INTO sync_refs (tbl, uid, col, target) '
+              'SELECT ?, ${q(other.uid)}, ?, ? FROM ${q(other.name)} '
+              'WHERE ${q(column)} = ? AND ${q(other.uid)} IS NOT NULL',
+              [other.name, column, uid, key],
+            );
+          }
           await db.customStatement(
             'UPDATE ${q(other.name)} SET ${q(column)} = NULL '
             'WHERE ${q(column)} = ?',
@@ -803,7 +1028,7 @@ class RowSync {
   }
 
   /// Fills in the references whose rows have come, and lets go of those
-  /// whose rows were deleted. Returns whether any changed.
+  /// whose rows were deleted (unless they may come back). Returns whether any changed.
   Future<bool> _resolveRefs(_Applied applied) async {
     var progress = false;
     for (final row in await _select(
@@ -821,7 +1046,10 @@ class RowSync {
         'WHERE ${q(other.uid)} = ?',
         [target],
       );
-      if (keys.isEmpty && await _buriedAt(other.name, target) == null) {
+      // A deleted row may come back when some table keeps rows that later
+      // edits spare: the reference waits for it then.
+      if (keys.isEmpty &&
+          (_revivable || await _buriedAt(other.name, target) == null)) {
         continue;
       }
       if (keys.isNotEmpty) {
@@ -960,6 +1188,10 @@ class RowSync {
       'DELETE FROM sync_refs WHERE tbl = ? AND uid = ?',
       [table, uid],
     );
+    await db.customStatement(
+      'DELETE FROM sync_spared WHERE tbl = ? AND uid = ?',
+      [table, uid],
+    );
   }
 
   Future<void> _unbury(String table, String uid) => db.customStatement(
@@ -1032,6 +1264,9 @@ class _Pending {
   int at = 0;
   bool whole = false;
   bool deleted = false;
+
+  /// The clock its change goes out with, given in the order of [at].
+  late Hlc clock;
 }
 
 /// What applying pulled batches did.
@@ -1039,6 +1274,18 @@ class _Applied {
   final changes = <AppliedChange>[];
   final conflicts = <(SyncedTable, RowConflict)>[];
   final tables = <String>{};
+
+  /// Rows another device deleted that stay, as they or a row that goes
+  /// with them changed after it, by the time of that latest change.
+  final spared = <(String, String), Hlc>{};
+
+  /// Rows to send whole again after the round.
+  final resend = <(String, String)>{};
+
+  /// Spared rows, and rows that came for them: the round's clock is noted
+  /// for them, as what was stamped before it may not have reached the
+  /// devices that deleted them.
+  final remember = <(String, String)>{};
 
   /// Fields to send again, as a value that stays.
   final reassert = <(String, String, String)>{};

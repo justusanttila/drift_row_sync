@@ -12,9 +12,17 @@ void main() {
   for (var seed = 1; seed <= 40; seed++) {
     test('run $seed', () => _run(seed), timeout: const Timeout.factor(4));
   }
+  // Stories and chapters that later edits keep come together the same.
+  for (var seed = 41; seed <= 60; seed++) {
+    test(
+      'run $seed, kept by later edits',
+      () => _run(seed, keptByLaterEdits: {'stories', 'chapters'}),
+      timeout: const Timeout.factor(4),
+    );
+  }
 }
 
-Future<void> _run(int seed) async {
+Future<void> _run(int seed, {Set<String> keptByLaterEdits = const {}}) async {
   final random = Random(seed);
   final log = MemoryRowLog();
   final scopes = <String>['library'];
@@ -43,6 +51,7 @@ Future<void> _run(int seed) async {
             await keepAsVariant(device, conflict);
           }
         },
+        keptByLaterEdits: keptByLaterEdits,
       ),
   ];
 

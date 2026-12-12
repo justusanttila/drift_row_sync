@@ -1,3 +1,25 @@
+## Unreleased
+
+- A table without a key column of its own (one keyed by two columns,
+  Firelit's chat casts) can sync with `key: 'rowid'`; a conflict on it no
+  longer fails the round.
+- `SyncedTable.keptByLaterEdits`: a deletion from another device spares a
+  row that it, or a row that would go with it, changed after the deletion
+  was made. The device keeps them all and sends them whole again, so they
+  come back on the devices that deleted them, as ChapterAI's Google Drive
+  sync used to bring back a story written in after its deletion.
+  References other rows held to them wait for them meanwhile instead of
+  being let go, so they come back filled in.
+- `RowSync.deletedElsewhere` applies a deletion known only by its time (a
+  story whose log the server dropped), by the same rule.
+
+- An edit keeps the time it was made when its round stamps it. A round used
+  to hand out clocks in the order the tables go out, so a row edited
+  offline took the time of a later edit to a row of an earlier table (a
+  book opened after a passage was translated) and won over what another
+  device wrote in between: the same book imported on two devices lost the
+  first device's translation.
+
 ## 0.1.4
 
 - `SyncedTable.uidFrom`: a table can make a new row's uid from what the row

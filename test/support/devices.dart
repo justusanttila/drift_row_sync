@@ -47,6 +47,29 @@ const schema = [
 List<SyncedTable> registry({
   Future<void> Function(GeneratedDatabase db, RowConflict conflict)?
   onMessageConflict,
+  Set<String> keptByLaterEdits = const {},
+}) => [
+  for (final table in _registry(onMessageConflict: onMessageConflict))
+    keptByLaterEdits.contains(table.name)
+        ? SyncedTable(
+            table.name,
+            columns: table.columns,
+            scope: table.scope,
+            key: table.key,
+            uid: table.uid,
+            references: table.references,
+            merges: table.merges,
+            onConflict: table.onConflict,
+            uidFrom: table.uidFrom,
+            localWhen: table.localWhen,
+            keptByLaterEdits: true,
+          )
+        : table,
+];
+
+List<SyncedTable> _registry({
+  Future<void> Function(GeneratedDatabase db, RowConflict conflict)?
+  onMessageConflict,
 }) => [
   const SyncedTable(
     'prompts',
@@ -124,6 +147,7 @@ class Device {
     Future<void> Function(Device device, RowConflict conflict)?
     onMessageConflict,
     int maxBatchBytes = RowSync.defaultMaxBatchBytes,
+    Set<String> keptByLaterEdits = const {},
   }) async {
     final db = TestDatabase();
     for (final statement in schema) {
@@ -137,6 +161,7 @@ class Device {
           device.conflicts.add(conflict);
           await onMessageConflict?.call(device, conflict);
         },
+        keptByLaterEdits: keptByLaterEdits,
       ),
       device: name,
       log: log,
