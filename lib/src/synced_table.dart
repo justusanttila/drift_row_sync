@@ -129,6 +129,7 @@ class SyncedTable {
     this.onConflict,
     this.uidFrom,
     this.localWhen = const {},
+    this.heldWhen,
     this.keptByLaterEdits = false,
     this.blanks,
     this.blankTogether = const {},
@@ -179,6 +180,17 @@ class SyncedTable {
   /// device that writes the column for such a row (fetching the text again)
   /// sends nothing.
   final Map<String, LocalWhen> localWhen;
+
+  /// Which rows stay on the device whole, as an SQL expression in which
+  /// `{row}` stands for the row; null when none do. HonyakuAI keeps the
+  /// lines of a web novel here until they are translated: every device
+  /// downloads the chapter from the site itself.
+  ///
+  /// It holds back rows that never synced: one goes out whole with the first
+  /// change that makes the expression false, and from then on it is a row
+  /// like any other, whatever the expression says. Rows that belong to one
+  /// held back have to be held too, or they wait for it.
+  final String? heldWhen;
 
   /// Whether a deletion from another device spares a row that was changed
   /// after it, here or on a device this one has heard from: the row itself
@@ -233,6 +245,9 @@ class SyncedTable {
 
   /// [uidFrom] for the row that SQL names [row], or null.
   String? uidFor(String row) => uidFrom?.replaceAll('{row}', row);
+
+  /// [heldWhen] for the row that SQL names [row], or null.
+  String? heldFor(String row) => heldWhen?.replaceAll('{row}', row);
 
   /// The column that ties the row to its owner, if any.
   String? get owner => switch (scope) {
