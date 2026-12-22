@@ -32,6 +32,10 @@ ChapterAI that log seals each batch with the story's key and keeps it in
   web novel Japanese, which any device can download from the site again).
   Their changes never go out; a new row arriving without them goes in with
   the column's `fill`, and a row already here keeps its own value.
+- **Rows kept on the device.** `heldWhen` holds back whole rows that never
+  synced for as long as an SQL condition is true (the lines of a web novel
+  until they are translated). A row goes out whole with the first change
+  that makes it false, and is like any other from then on.
 - **Capture.** Triggers on each table write `(table, uid, op, changed
   columns)` into `sync_outbox` in the same transaction as the write, so
   every code path is caught. While pulled changes are written, the triggers

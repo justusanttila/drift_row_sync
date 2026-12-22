@@ -132,10 +132,21 @@ List<String> triggersFor(SyncedTable table) {
   ];
 }
 
+/// Makes the index that keeps two rows of [table] from having one uid.
+Future<void> indexUids(GeneratedDatabase db, SyncedTable table) async {
+  if (table.uid == table.key) return;
+  await db.customStatement(
+    'CREATE UNIQUE INDEX IF NOT EXISTS ${q('sync_${table.name}_uid')} '
+    'ON ${q(table.name)} (${q(table.uid)})',
+  );
+}
+
 /// Gives the rows of [table] that have no uid one: what
 /// [SyncedTable.uidFrom] makes, else a random UUIDv7.
 Future<void> fillUids(GeneratedDatabase db, SyncedTable table) async {
   if (table.uid == table.key) return;
+  // Before the uids, which are looked for in it.
+  await indexUids(db, table);
   if (table.uidFrom == null) {
     await db.customStatement(
       'UPDATE ${q(table.name)} SET ${q(table.uid)} = $sqlUuid '
@@ -143,7 +154,13 @@ Future<void> fillUids(GeneratedDatabase db, SyncedTable table) async {
     );
     return;
   }
-  // One row at a time, so each sees the uids given before it.
+  // All at once where the uid is free. What is left has a uid another row
+  // holds, or none could be made.
+  await db.customStatement(
+    'UPDATE OR IGNORE ${q(table.name)} AS r0 SET ${q(table.uid)} = '
+    "NULLIF((${table.uidFor('r0')}), '') WHERE ${q(table.uid)} IS NULL",
+  );
+  // Those go one row at a time, so each sees the uids given before it.
   for (final row
       in await db
           .customSelect(

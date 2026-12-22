@@ -1,5 +1,13 @@
 ## Unreleased
 
+- `SyncedTable.heldWhen`: rows that stay on the device whole until they
+  change into something worth sending, such as the lines of a web novel
+  before they are translated.
+- `RowSync.joinLate`: a scope whose rows every device made on its own (after
+  an update rewrote its tables) joins the log another device was first to
+  fill, without its rows winning by coming later.
+- Rows that never synced get the uids their table makes all at once, not one
+  by one, which took minutes for a table of a hundred thousand rows.
 - A table without a key column of its own (one keyed by two columns,
   Firelit's chat casts) can sync with `key: 'rowid'`; a conflict on it no
   longer fails the round.
