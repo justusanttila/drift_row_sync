@@ -1,3 +1,5 @@
+import 'package:drift/drift.dart';
+
 import 'synced_table.dart';
 
 /// The milliseconds since 1970, as SQLite knows them. 'now' holds still
@@ -128,4 +130,31 @@ List<String> triggersFor(SyncedTable table) {
         'INSERT INTO sync_outbox (tbl, uid, op, cols, at) VALUES '
         "('$name', OLD.$uid, 'delete', '', $sqlNow); END",
   ];
+}
+
+/// Gives the rows of [table] that have no uid one: what
+/// [SyncedTable.uidFrom] makes, else a random UUIDv7.
+Future<void> fillUids(GeneratedDatabase db, SyncedTable table) async {
+  if (table.uid == table.key) return;
+  if (table.uidFrom == null) {
+    await db.customStatement(
+      'UPDATE ${q(table.name)} SET ${q(table.uid)} = $sqlUuid '
+      'WHERE ${q(table.uid)} IS NULL',
+    );
+    return;
+  }
+  // One row at a time, so each sees the uids given before it.
+  for (final row
+      in await db
+          .customSelect(
+            'SELECT ${q(table.key)} AS k FROM ${q(table.name)} '
+            'WHERE ${q(table.uid)} IS NULL ORDER BY ${q(table.key)}',
+          )
+          .get()) {
+    await db.customStatement(
+      'UPDATE ${q(table.name)} AS r0 SET ${q(table.uid)} = '
+      '${uidFill(table, 'r0')} WHERE ${q(table.key)} = ?',
+      [row.data['k']],
+    );
+  }
 }

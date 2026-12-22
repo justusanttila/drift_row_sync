@@ -56,6 +56,11 @@ ChapterAI that log seals each batch with the story's key and keeps it in
     `onConflict` gets the lost value; ChapterAI keeps a lost message text as
     a variant. Only the device whose value lost is told, so the variant is
     made once.
+  - A table with `blanks` tells a field a row was only made with from one
+    that was written: a book imported on a second device comes with no
+    translated title, and later than the title given on the first. Such a
+    blank never replaces a written value; the device that notices sends the
+    value again, so builds without the rule end with it too.
   - A deleted row leaves a tombstone, and no later edit brings it back.
     Only the whole row written again after the deletion does (a book
     deleted and imported again), on every device. Rows it owns or that

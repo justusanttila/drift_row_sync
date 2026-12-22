@@ -70,6 +70,34 @@ Future<CopiedRows> copyRowsFrom(
       row['name']! as String,
   };
 
+  // The uid the table makes for the row [key] of [alias]. The expression
+  // looks up the rows this one belongs to in [db], so the row is given with
+  // [references], their keys there: under its own keys it would take the uid
+  // of whichever rows of [db] have the same numbers.
+  Future<String?> madeUid(
+    SyncedTable table,
+    Set<String> source,
+    Object key,
+    Map<String, Object?> references,
+  ) async {
+    final made = table.uidFor('r');
+    if (made == null) return null;
+    final row = [
+      for (final column in source)
+        references.containsKey(column) ? '? AS ${q(column)}' : 's.${q(column)}',
+    ].join(', ');
+    final found = await select(
+      'SELECT ($made) AS made FROM (SELECT $row FROM $from.${q(table.name)} '
+      'AS s WHERE s.${q(table.key)} = ?) AS r',
+      [
+        for (final column in source)
+          if (references.containsKey(column)) references[column],
+        key,
+      ],
+    );
+    return found.single['made'] as String?;
+  }
+
   for (final table in tables) {
     final source = await columnsOf(alias, table.name);
     if (source.isEmpty) continue;
@@ -79,34 +107,19 @@ Future<CopiedRows> copyRowsFrom(
         if (source.contains(column) && target.contains(column)) column,
     ];
     final textKey = table.key == table.uid;
-    final made = table.uidFor('r');
+    // A database that never synced has no uids yet. With them its rows are
+    // told from the ones to copy.
+    await fillUids(db, table);
     final map = keys[table.name] = {};
     var added = 0;
     var kept = 0;
     final rows = await select(
       'SELECT r.${q(table.key)} AS "_key", r.${q(table.uid)} AS "_uid"'
-      '${made == null ? '' : ', ($made) AS "_made"'}'
       '${[for (final c in columns) ', r.${q(c)}'].join()} '
       'FROM $from.${q(table.name)} AS r ORDER BY r.${q(table.key)}',
     );
     for (final row in rows) {
       final sourceKey = row['_key']!;
-      var uid = row['_uid'] as String?;
-      if (uid == null || uid.isEmpty) uid = row['_made'] as String?;
-      if (uid != null && uid.isNotEmpty) {
-        final existing = await select(
-          'SELECT ${q(table.key)} AS k FROM main.${q(table.name)} '
-          'WHERE ${q(table.uid)} = ?',
-          [uid],
-        );
-        if (existing.isNotEmpty) {
-          map[sourceKey] = existing.single['k']!;
-          kept++;
-          continue;
-        }
-      } else {
-        uid = (await select('SELECT $sqlUuid AS u')).single['u']! as String;
-      }
       final values = <Object?>[];
       final waiting = <(String, String, Object)>[];
       for (final column in columns) {
@@ -120,6 +133,27 @@ Future<CopiedRows> copyRowsFrom(
         values.add(mapped);
         // A row of a table copied later, or of this one further on.
         if (mapped == null) waiting.add((column, referenced, value));
+      }
+      var uid = row['_uid'] as String?;
+      if (uid == null || uid.isEmpty) {
+        uid = await madeUid(table, source, sourceKey, {
+          for (final (i, column) in columns.indexed)
+            if (table.references.containsKey(column)) column: values[i],
+        });
+      }
+      if (uid != null && uid.isNotEmpty) {
+        final existing = await select(
+          'SELECT ${q(table.key)} AS k FROM main.${q(table.name)} '
+          'WHERE ${q(table.uid)} = ?',
+          [uid],
+        );
+        if (existing.isNotEmpty) {
+          map[sourceKey] = existing.single['k']!;
+          kept++;
+          continue;
+        }
+      } else {
+        uid = (await select('SELECT $sqlUuid AS u')).single['u']! as String;
       }
       // The uid is the key where the table has no other.
       final names = [table.uid, ...columns].map(q).join(', ');

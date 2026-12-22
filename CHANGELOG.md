@@ -3,6 +3,17 @@
 - A table without a key column of its own (one keyed by two columns,
   Firelit's chat casts) can sync with `key: 'rowid'`; a conflict on it no
   longer fails the round.
+- `SyncedTable.blanks`: for rows two devices can make on their own (a book
+  imported on both), a field a row was only made with never replaces one
+  that was written, whichever is later. Importing a book again on a second
+  device used to wipe the title and text translated on the first.
+- `copyRowsFrom` makes the uid of a row that never synced from the rows it
+  belongs to in the database it is copied into. It used to look those up by
+  the other database's keys, so a row could pass for one of another parent
+  and be left out.
+- `copyRowsFrom` into a database that never synced knows its rows by the
+  uids their tables make, instead of failing on the unique keys of a row
+  both have.
 - `SyncedTable.keptByLaterEdits`: a deletion from another device spares a
   row that it, or a row that would go with it, changed after the deletion
   was made. The device keeps them all and sends them whole again, so they
