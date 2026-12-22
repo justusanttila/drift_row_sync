@@ -222,4 +222,88 @@ void main() {
       await db.close();
     },
   );
+
+  group('rows named after what they belong to', () {
+    const tables = [
+      SyncedTable(
+        'stories',
+        columns: ['title'],
+        scope: RowScope.fixed('library'),
+        uidFrom: "'story/' || {row}.title",
+      ),
+      SyncedTable(
+        'chapters',
+        columns: ['story_id', 'number', 'summary'],
+        scope: RowScope.fixed('library'),
+        references: {'story_id': 'stories'},
+        uidFrom:
+            '(SELECT uid FROM stories WHERE id = {row}.story_id) '
+            "|| '/chapter/' || {row}.number",
+      ),
+    ];
+
+    Future<void> story(GeneratedDatabase db, String title, String text) async {
+      await db.customStatement('INSERT INTO stories (title) VALUES (?)', [
+        title,
+      ]);
+      await db.customStatement(
+        'INSERT INTO chapters (story_id, number, summary) '
+        'VALUES (last_insert_rowid(), 1, ?)',
+        [text],
+      );
+    }
+
+    for (final synced in [true, false]) {
+      test('come over under their own parent, and one both have stays as it '
+          'is here, ${synced ? 'synced' : 'never synced'}', () async {
+        final other = await open('other');
+        await story(other, 'Theirs', 'their text');
+        await story(other, 'Both', 'their copy');
+        await other.close();
+
+        final db = await open('here');
+        if (synced) {
+          await RowSync(
+            db,
+            tables,
+            device: 'here',
+            log: MemoryRowLog(),
+          ).install();
+        }
+        await story(db, 'Mine', 'my text');
+        await story(db, 'Both', 'my copy');
+        await db.customStatement('ATTACH DATABASE ? AS incoming', [
+          '${dir.path}/other.db',
+        ]);
+        await copyRowsFrom(db, tables, alias: 'incoming');
+        await db.customStatement('DETACH DATABASE incoming');
+
+        expect(
+          await rows(
+            db,
+            'SELECT s.title, c.summary, c.uid FROM chapters c '
+            'JOIN stories s ON s.id = c.story_id ORDER BY s.title',
+          ),
+          [
+            {
+              'title': 'Both',
+              'summary': 'my copy',
+              'uid': 'story/Both/chapter/1',
+            },
+            {
+              'title': 'Mine',
+              'summary': 'my text',
+              'uid': 'story/Mine/chapter/1',
+            },
+            {
+              'title': 'Theirs',
+              'summary': 'their text',
+              'uid': 'story/Theirs/chapter/1',
+            },
+          ],
+        );
+        await db.close();
+      });
+    }
+  });
 }

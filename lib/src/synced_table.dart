@@ -130,6 +130,8 @@ class SyncedTable {
     this.uidFrom,
     this.localWhen = const {},
     this.keptByLaterEdits = false,
+    this.blanks,
+    this.blankTogether = const {},
   });
 
   final String name;
@@ -187,6 +189,38 @@ class SyncedTable {
   /// again, so they come back on the devices that deleted them. A deletion
   /// made after every change still takes it all.
   final bool keptByLaterEdits;
+
+  /// The values that mean "nothing written yet", by column (a batch's
+  /// `is_translated: 0`), for a table whose rows two devices can make on
+  /// their own ([uidFrom], or a natural key). Null and the empty text always
+  /// do. Null, the default, turns the rule off.
+  ///
+  /// A book imported on a second device comes with every field an import
+  /// leaves empty, and later than the first device's: by clock alone those
+  /// would wipe what was written there. With this, a blank a row was made
+  /// with never replaces something written, whichever is later, and the
+  /// written value goes out again where the blank went first. Clearing a
+  /// field another device filled still clears it.
+  final Map<String, Object>? blanks;
+
+  /// Columns written in one go, which are blank only when all of them are.
+  /// A batch translated without problems has no notes, and those empty
+  /// notes belong to its text: they must not give way to the notes on
+  /// another device's translation of it.
+  final Set<String> blankTogether;
+
+  /// Whether the value of [column] in [row] (the columns of a row, or of a
+  /// change to one) is one a row is only made with ([blanks]).
+  bool isBlank(String column, Map<String, Object?> row) {
+    bool blank(String column) {
+      final value = row[column];
+      return value == null || value == '' || value == blanks?[column];
+    }
+
+    return blankTogether.contains(column)
+        ? blankTogether.every(blank)
+        : blank(column);
+  }
 
   /// Whether a new row can go in with [present] columns: every synced
   /// column but those [localWhen] may leave out.

@@ -123,24 +123,7 @@ class RowSync {
         ['sync_${table.name}_insert'],
       );
       if (table.uid != table.key) {
-        if (table.uidFrom == null) {
-          await db.customStatement(
-            'UPDATE ${q(table.name)} SET ${q(table.uid)} = $sqlUuid '
-            'WHERE ${q(table.uid)} IS NULL',
-          );
-        } else {
-          // One row at a time, so each sees the uids given before it.
-          for (final row in await _select(
-            'SELECT ${q(table.key)} AS k FROM ${q(table.name)} '
-            'WHERE ${q(table.uid)} IS NULL ORDER BY ${q(table.key)}',
-          )) {
-            await db.customStatement(
-              'UPDATE ${q(table.name)} AS r0 SET ${q(table.uid)} = '
-              '${uidFill(table, 'r0')} WHERE ${q(table.key)} = ?',
-              [row.data['k']],
-            );
-          }
-        }
+        await fillUids(db, table);
         await db.customStatement(
           'CREATE UNIQUE INDEX IF NOT EXISTS '
           '${q('sync_${table.name}_uid')} '
@@ -550,7 +533,24 @@ class RowSync {
           [table, uid],
         );
       }
-      for (final (table, uid, column) in applied.reassert) {
+      for (final MapEntry(key: (table, uid, column), value: beaten)
+          in applied.reassert.entries) {
+        // Another device sent it again already, or it changed since.
+        final now = (await _clocks(table, uid))[column];
+        if (now == null || now > beaten) continue;
+        final synced = _byName[table]!;
+        if (synced.blanks != null &&
+            synced.mergeOf(column) == FieldMerge.lastWriter) {
+          final rows = await _select(
+            'SELECT * FROM ${q(table)} '
+            'WHERE ${q(synced.uid)} = ?',
+            [uid],
+          );
+          // Still blank everywhere: nothing to send.
+          if (rows.isEmpty || synced.isBlank(column, rows.single.data)) {
+            continue;
+          }
+        }
         await db.customStatement(
           'INSERT INTO sync_outbox (tbl, uid, op, cols, at) '
           "VALUES (?, ?, 'put', ?, $sqlNow)",
@@ -719,12 +719,45 @@ class RowSync {
           if (_isTrue(value) && !_isTrue(current)) changed[column] = value;
           if (!_isTrue(value) && _isTrue(current)) {
             // The other device unset it: set it there again.
-            applied.reassert.add((table.name, uid, column));
+            applied.reassert[(table.name, uid, column)] = field.clock;
           }
           if (local == null || field.clock > local) {
             await _setClock(table.name, uid, column, field.clock);
           }
         case FieldMerge.lastWriter:
+          if (!baseline &&
+              table.blanks != null &&
+              local != null &&
+              field.previous == null) {
+            // Written by a device that made the row on its own: another,
+            // or this one, reading back what it sent before it had seen
+            // the others'.
+            final blankThere = table.isBlank(column, incoming);
+            final blankHere = table.isBlank(column, row);
+            if (blankThere && !blankHere) {
+              // Devices that had only the blank are sent the value again.
+              if (field.clock > local) {
+                applied.reassert[(table.name, uid, column)] = field.clock;
+              }
+              continue;
+            }
+            if (blankHere && field.clock.device != device) {
+              // As if the later of the two had never been written: the
+              // earlier keeps its own clock, so what was written over it
+              // before the later blank still applies.
+              if (field.clock > local && blankThere) continue;
+              if (local > field.clock) {
+                if (current != value) changed[column] = value;
+                taken.add(column);
+                await _setClock(table.name, uid, column, field.clock);
+                final beaten = applied.reassert[(table.name, uid, column)];
+                if (beaten == null || local > beaten) {
+                  applied.reassert[(table.name, uid, column)] = local;
+                }
+                continue;
+              }
+            }
+          }
           if (local != null && !(field.clock > local)) continue;
           taken.add(column);
           if (current != value) changed[column] = value;
@@ -1287,8 +1320,9 @@ class _Applied {
   /// devices that deleted them.
   final remember = <(String, String)>{};
 
-  /// Fields to send again, as a value that stays.
-  final reassert = <(String, String, String)>{};
+  /// Fields to send again, as a value that stays, by the clock of the
+  /// change it has to beat.
+  final reassert = <(String, String, String), Hlc>{};
 
   void add(
     SyncedTable table,
