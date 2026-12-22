@@ -158,65 +158,70 @@ class RowSync {
     await _send();
   });
 
-  /// Joins [scope]'s log with rows this device made on its own from what the
-  /// other devices had too, such as each device rewriting its books into new
-  /// tables after an update. They are as old as can be: what the log says of
+  /// Joins the logs of [scopes] with rows this device made on its own from
+  /// what the other devices had too, such as each device rewriting its books
+  /// into new tables after an update. They are as old as can be: what the log says of
   /// a row wins, save where it holds a blank and this device something
   /// written ([SyncedTable.blanks]), and only what the log lacks goes out.
   /// Offered as new rows they would win by coming later, over everything
   /// edited since on the device that was first.
   ///
-  /// Use it instead of the first [sync] of the scope. [settle] runs once the
-  /// log is in, before what it lacks is looked up. A round that fails leaves
-  /// it safe to call again.
-  Future<void> joinLate(String scope, {Future<void> Function()? settle}) =>
-      _serial(() async {
-        final oldest = Hlc.zero(device);
-        await db.transaction(() async {
-          await _dropHeld();
-          for (final table in tables) {
-            final waiting = await _select(
-              'SELECT DISTINCT o.uid FROM sync_outbox o '
-              "WHERE o.tbl = ? AND o.op = 'put' AND o.uid IS NOT NULL "
-              'AND NOT EXISTS (SELECT 1 FROM sync_rows r '
-              'WHERE r.tbl = o.tbl AND r.uid = o.uid)',
-              [table.name],
-            );
-            for (final entry in waiting) {
-              final uid = entry.read<String>('uid');
-              final rows = await _select(
-                'SELECT * FROM ${q(table.name)} WHERE ${q(table.uid)} = ?',
-                [uid],
-              );
-              if (rows.isEmpty) continue;
-              if (await _scopeOf(table, uid, rows.single.data) != scope) {
-                continue;
-              }
-              final local = await _keptHere(table, uid);
-              for (final column in table.columns) {
-                if (local.contains(column)) continue;
-                await _setClock(table.name, uid, column, oldest);
-              }
-              await _remember(table.name, uid, scope);
-            }
-          }
-          await db.customStatement(
-            'DELETE FROM sync_outbox WHERE EXISTS (SELECT 1 FROM sync_rows r '
-            'WHERE r.tbl = sync_outbox.tbl AND r.uid = sync_outbox.uid '
-            "AND r.scope = ?) AND op = 'put'",
-            [scope],
-          );
-        });
-        await _pull(scope);
-        await settle?.call();
-        await db.customStatement(
-          'INSERT INTO sync_outbox (tbl, uid, op, cols, at) '
-          "SELECT r.tbl, r.uid, 'put', '*', $sqlNow FROM sync_rows r "
-          'JOIN sync_clocks c ON c.tbl = r.tbl AND c.uid = r.uid '
-          'WHERE r.scope = ? GROUP BY r.tbl, r.uid HAVING max(c.hlc) = ?',
-          [scope, '$oldest'],
+  /// Use it before the first [sync] or [push] after the rows were made, for
+  /// all such scopes at once, as those stamp whatever waits. [settle] runs
+  /// for a scope once its log is in, before what it lacks is looked up. A
+  /// round that fails leaves it safe to call again.
+  Future<void> joinLate(
+    Iterable<String> scopes, {
+    Future<void> Function(String scope)? settle,
+  }) => _serial(() async {
+    final joining = scopes.toSet();
+    if (joining.isEmpty) return;
+    final oldest = Hlc.zero(device);
+    await db.transaction(() async {
+      await _dropHeld();
+      for (final table in tables) {
+        final waiting = await _select(
+          'SELECT DISTINCT o.uid FROM sync_outbox o '
+          "WHERE o.tbl = ? AND o.op = 'put' AND o.uid IS NOT NULL "
+          'AND NOT EXISTS (SELECT 1 FROM sync_rows r '
+          'WHERE r.tbl = o.tbl AND r.uid = o.uid)',
+          [table.name],
         );
-      });
+        for (final entry in waiting) {
+          final uid = entry.read<String>('uid');
+          final rows = await _select(
+            'SELECT * FROM ${q(table.name)} WHERE ${q(table.uid)} = ?',
+            [uid],
+          );
+          if (rows.isEmpty) continue;
+          final scope = await _scopeOf(table, uid, rows.single.data);
+          if (scope == null || !joining.contains(scope)) continue;
+          final local = await _keptHere(table, uid);
+          for (final column in table.columns) {
+            if (local.contains(column)) continue;
+            await _setClock(table.name, uid, column, oldest);
+          }
+          await _remember(table.name, uid, scope);
+          await db.customStatement(
+            'DELETE FROM sync_outbox WHERE tbl = ? AND uid = ? '
+            "AND op = 'put'",
+            [table.name, uid],
+          );
+        }
+      }
+    });
+    for (final scope in joining) {
+      await _pull(scope);
+      await settle?.call(scope);
+      await db.customStatement(
+        'INSERT INTO sync_outbox (tbl, uid, op, cols, at) '
+        "SELECT r.tbl, r.uid, 'put', '*', $sqlNow FROM sync_rows r "
+        'JOIN sync_clocks c ON c.tbl = r.tbl AND c.uid = r.uid '
+        'WHERE r.scope = ? GROUP BY r.tbl, r.uid HAVING max(c.hlc) = ?',
+        [scope, '$oldest'],
+      );
+    }
+  });
 
   /// Applies a deletion this device can no longer read from the log: the
   /// row [uid] of [table], deleted on another device at [at] (the server

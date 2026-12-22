@@ -195,7 +195,7 @@ void main() {
       await b.run(
         "INSERT INTO lines (book_id, place, source) VALUES ('file-1', 4, '夜4')",
       );
-      await b.sync.joinLate('file-1');
+      await b.sync.joinLate(['file-1']);
       await b.sync.sync(['library', 'file-1']);
       const both = ['夜1=Evening', '夜2=Dark', '夜3=Black', '夜4='];
       expect(await b.lines('file-1'), both);
@@ -215,7 +215,7 @@ void main() {
         before: (db) => _addBook(db, 'file-1', english: ['Night']),
       );
       final before = log.length('file-1');
-      await b.sync.joinLate('file-1');
+      await b.sync.joinLate(['file-1']);
       await b.sync.sync(['file-1']);
       expect(log.length('file-1'), before);
     });
@@ -233,10 +233,9 @@ void main() {
       await b.run(
         "INSERT INTO lines (book_id, place, source) VALUES ('file-1', 4, 'x')",
       );
-      await b.sync.joinLate(
+      await b.sync.joinLate([
         'file-1',
-        settle: () => b.run('DELETE FROM lines WHERE place > 3'),
-      );
+      ], settle: (_) => b.run('DELETE FROM lines WHERE place > 3'));
       await b.sync.sync(['file-1']);
       await a.sync.sync(['file-1']);
       expect(await a.count('lines'), 3);
