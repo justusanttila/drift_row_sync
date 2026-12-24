@@ -148,6 +148,7 @@ class Device {
     onMessageConflict,
     int maxBatchBytes = RowSync.defaultMaxBatchBytes,
     Set<String> keptByLaterEdits = const {},
+    RowSteps? steps,
   }) async {
     final db = TestDatabase();
     for (final statement in schema) {
@@ -167,6 +168,7 @@ class Device {
       log: log,
       onApplied: (db, changes) async => device.applied.addAll(changes),
       maxBatchBytes: maxBatchBytes,
+      steps: steps,
     );
     device = Device._(name, db, sync);
     await sync.install();
@@ -253,7 +255,7 @@ class Device {
 }
 
 /// A log whose reply to a commit can be lost after the batch went in.
-class LossyLog implements RowLog {
+class LossyLog implements PagedRowLog {
   LossyLog(this.inner);
 
   final MemoryRowLog inner;
@@ -275,5 +277,11 @@ class LossyLog implements RowLog {
   Future<List<LoggedBatch>> after(String scope, int position) async {
     if (offline) throw StateError('offline');
     return inner.after(scope, position);
+  }
+
+  @override
+  Future<List<LoggedBatch>> page(String scope, int position) async {
+    if (offline) throw StateError('offline');
+    return inner.page(scope, position);
   }
 }

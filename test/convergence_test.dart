@@ -20,9 +20,32 @@ void main() {
       timeout: const Timeout.factor(4),
     );
   }
+  // Some of the devices take what comes in steps of a change or two, with
+  // messages in parts of their own, each with its suggestions.
+  for (var seed = 61; seed <= 100; seed++) {
+    test(
+      'run $seed, in steps',
+      () => _run(
+        seed,
+        keptByLaterEdits: seed.isEven ? {'stories', 'chapters'} : const {},
+        inSteps: true,
+      ),
+      timeout: const Timeout.factor(4),
+    );
+  }
 }
 
-Future<void> _run(int seed, {Set<String> keptByLaterEdits = const {}}) async {
+int? _part(String table, String uid) => switch (table) {
+  'messages' => uid.codeUnits.last % 4,
+  'suggestions' => int.parse(uid.split('-').last) % 4,
+  _ => null,
+};
+
+Future<void> _run(
+  int seed, {
+  Set<String> keptByLaterEdits = const {},
+  bool inSteps = false,
+}) async {
   final random = Random(seed);
   final log = MemoryRowLog();
   final scopes = <String>['library'];
@@ -52,6 +75,15 @@ Future<void> _run(int seed, {Set<String> keptByLaterEdits = const {}}) async {
           }
         },
         keptByLaterEdits: keptByLaterEdits,
+        maxBatchBytes: inSteps ? 2000 : RowSync.defaultMaxBatchBytes,
+        steps: inSteps && i > 0
+            ? RowSteps(
+                partOf: _part,
+                placeIn: (_) async => i,
+                busy: Duration.zero,
+                smallest: i,
+              )
+            : null,
       ),
   ];
 
@@ -135,6 +167,10 @@ Future<void> _run(int seed, {Set<String> keptByLaterEdits = const {}}) async {
       case 21 || 22:
         if (await pick(device, 'messages') case final message?) {
           await device.insert('suggestions', {
+            // In the part of its message ([_part]).
+            'uid':
+                's${random.nextInt(1 << 32)}-'
+                '${(await device.uidOf('messages', message)).codeUnits.last}',
             'message_id': message,
             'text': 'x',
           });
@@ -225,6 +261,7 @@ Future<void> _run(int seed, {Set<String> keptByLaterEdits = const {}}) async {
     expect(await device.value('SELECT count(*) FROM sync_outbox'), 0);
     expect(await device.value('SELECT count(*) FROM sync_pending'), 0);
     expect(await device.value('SELECT count(*) FROM sync_parked'), 0);
+    expect(await device.value('SELECT count(*) FROM sync_incoming'), 0);
     await device.close();
   }
 }

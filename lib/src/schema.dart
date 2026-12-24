@@ -63,6 +63,12 @@ const bookkeeping = [
   'CREATE TABLE IF NOT EXISTS sync_parked ('
       'seq INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, '
       'bytes BLOB NOT NULL)',
+  // Fetched batches applied in steps, until all of each is: the parts of
+  // the scope it still has changes for, with how many (RowSteps).
+  'CREATE TABLE IF NOT EXISTS sync_incoming ('
+      'scope TEXT NOT NULL, position INTEGER NOT NULL, '
+      'parts TEXT NOT NULL, bytes BLOB NOT NULL, '
+      'PRIMARY KEY (scope, position))',
 ];
 
 /// The uid a new row of [table] gets, the row named [row] in SQL: the
