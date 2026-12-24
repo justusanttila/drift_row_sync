@@ -1,5 +1,14 @@
 ## Unreleased
 
+- `RowSteps`: a round applies and stamps in short transactions, the parts
+  nearest the user's place first, so an app can go on reading its database
+  while a long book syncs. Without it a scope's pull is one transaction, as
+  before. `PagedRowLog` gives such a round its log page by page, and
+  `RowSync.stop()` ends it between two steps. Adds the table `sync_incoming`,
+  which `install()` makes.
+- Rows are looked up and written many at a time instead of one by one, with
+  or without steps, and large batches are packed and read outside the main
+  isolate.
 - `SyncedTable.heldWhen`: rows that stay on the device whole until they
   change into something worth sending, such as the lines of a web novel
   before they are translated.

@@ -1,18 +1,11 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
-import 'package:archive/archive.dart';
-
+import 'background.dart' if (dart.library.io) 'background_io.dart';
 import 'hlc.dart';
 
-/// [bytes] gzipped. Written so it reads the same with archive 3 (which
-/// may return null) and 4, for apps held at 3 by other packages (epubx).
-List<int> _gzip(List<int> bytes) => _encode(bytes) ?? const [];
-
-List<int>? _encode(List<int> bytes) => GZipEncoder().encode(bytes);
-
 /// The batch format this build writes and reads. A batch in a newer one
-/// stops its scope's sync with nothing applied.
+/// stops its scope's sync there, with nothing of it applied.
 const rowBatchFormat = 1;
 
 /// A batch this build can't read.
@@ -87,7 +80,7 @@ class RowBatch {
       if (baseline) 'baseline': true,
       'changes': [for (final change in changes) _encodeChange(change)],
     };
-    return Uint8List.fromList(_gzip(utf8.encode(jsonEncode(json))));
+    return Uint8List.fromList(gzip(utf8.encode(jsonEncode(json))));
   }
 
   /// About how many bytes [change] adds to a batch before compression,
@@ -119,7 +112,7 @@ class RowBatch {
   static RowBatch decode(Uint8List bytes) {
     final Object? json;
     try {
-      json = jsonDecode(utf8.decode(GZipDecoder().decodeBytes(bytes)));
+      json = jsonDecode(utf8.decode(gunzip(bytes)));
     } on Object catch (error) {
       throw RowBatchFormatException('Unreadable batch: $error');
     }
@@ -147,6 +140,56 @@ class RowBatch {
       throw RowBatchFormatException('Malformed batch: $error');
     }
   }
+
+  /// How many bytes of encoded batches are worth an isolate of their own.
+  static const _worthAnIsolate = 64 * 1024;
+
+  /// [encoded] batches decoded, on another isolate when they are large.
+  static Future<List<RowBatch>> decodeAll(List<Uint8List> encoded) {
+    List<RowBatch> decodeEach() => [
+      for (final bytes in encoded) RowBatch.decode(bytes),
+    ];
+    return _inBackgroundWhenLarge(encoded, decodeEach);
+  }
+
+  /// The changes of [encoded], batches of one scope by one device, as one
+  /// batch named [id].
+  static Future<Uint8List> join(List<Uint8List> encoded, String id) {
+    Uint8List joinThem() {
+      final parts = [
+        for (final bytes in encoded)
+          jsonDecode(utf8.decode(gunzip(bytes))) as Map<String, Object?>,
+      ];
+      return Uint8List.fromList(
+        gzip(
+          utf8.encode(
+            jsonEncode({
+              ...parts.first,
+              'id': id,
+              'changes': [
+                for (final part in parts) ...part['changes']! as List<Object?>,
+              ],
+            }),
+          ),
+        ),
+      );
+    }
+
+    return _inBackgroundWhenLarge(encoded, joinThem);
+  }
+
+  static Future<T> _inBackgroundWhenLarge<T>(
+    List<Uint8List> encoded,
+    T Function() work,
+  ) async =>
+      encoded.fold(0, (sum, bytes) => sum + bytes.length) < _worthAnIsolate
+      ? work()
+      : inBackground(work);
+
+  /// How many bytes a batch takes before compression, from the last four
+  /// of its gzip encoding ([tail]).
+  static int unpackedSize(Uint8List tail) =>
+      ByteData.sublistView(tail).getUint32(0, Endian.little);
 
   static RowChange _decodeChange(Map<String, Object?> json) {
     final table = json['t']! as String;

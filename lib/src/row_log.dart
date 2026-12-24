@@ -21,3 +21,11 @@ abstract interface class RowLog {
   /// The batches after [position] in [scope]'s log, in order.
   Future<List<LoggedBatch>> after(String scope, int position);
 }
+
+/// A log that hands out a long stretch in pages, so a device can start on
+/// the first of a book's batches while the rest are on their way.
+abstract interface class PagedRowLog implements RowLog {
+  /// The first batches after [position] in [scope]'s log, in order, as many
+  /// as the log gives at a time; none when [position] is its end.
+  Future<List<LoggedBatch>> page(String scope, int position);
+}

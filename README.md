@@ -52,7 +52,8 @@ ChapterAI that log seals each batch with the story's key and keeps it in
   commit it twice.
 - **Applying.** A scope's new batches are all decoded before any is
   applied (a newer format stops that scope with nothing changed), then
-  applied in one transaction with the scope's position in its log.
+  applied in one transaction with the scope's position in its log. With
+  `RowSteps` a long pull is applied in parts instead; see below.
   - A field takes the change with the later clock (`FieldMerge.lastWriter`),
     or stays set once either device set it (`FieldMerge.trueWins`).
   - Each field change carries the clock of the value it replaced. When this
@@ -91,6 +92,27 @@ ChapterAI that log seals each batch with the story's key and keeps it in
 
   What the hooks write is captured like any local write and sent at the end
   of the round. Drift's streams hear about the changed tables.
+- **In steps.** One transaction for a whole book keeps every other read of
+  the database waiting until it is done. A `RowSync` made with `RowSteps`
+  works in short transactions instead, each about `busy` long (its size
+  follows how fast the device is), so the app goes on reading in between.
+  - Fetched batches wait in `sync_incoming`, so a round that is cut off goes
+    on from there without fetching them again.
+  - `partOf` says which part of its scope a row belongs to (the chapter), and
+    `placeIn` which part the user is at. Rows that are in no part come
+    first, then the parts nearest that place, those ahead of it before those
+    behind. The place is asked again before each step, so the order follows
+    the user. Rows that refer to each other belong in the same part.
+  - A part is written when everything fetched for it can be. The scope's
+    batches are thus not applied all at once: a newer format stops the scope
+    where it stands, with the batches before it applied.
+  - A batch that deletes a row other parts hang from is applied on its own,
+    after everything before it.
+  - The outbox is stamped in steps too, and the small batches of one scope
+    are joined before they are sent.
+  - A `PagedRowLog` is read page by page, so a long log needn't be held in
+    memory whole. `RowSync.stop()` ends a round after the step it is in;
+    the round throws `RowSyncStopped`, and the next one goes on from there.
 - **Rows under another row's log.** `RowScope.under(column)` puts a row in
   a log named by the uid of the row it references, while that row itself
   may sit in another log: HonyakuAI's books are in the library's log, so

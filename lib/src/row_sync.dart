@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math';
 
 import 'package:drift/drift.dart';
@@ -6,8 +7,20 @@ import 'package:drift/drift.dart';
 import 'batch.dart';
 import 'hlc.dart';
 import 'row_log.dart';
+import 'row_steps.dart';
 import 'schema.dart';
 import 'synced_table.dart';
+
+part 'row_sync_many.dart';
+part 'row_sync_steps.dart';
+
+/// A round ended early by [RowSync.stop].
+class RowSyncStopped implements Exception {
+  const RowSyncStopped();
+
+  @override
+  String toString() => 'RowSyncStopped';
+}
 
 /// A scope's rows as one batch, and the log position it covers.
 class RowBaseline {
@@ -32,6 +45,7 @@ class RowSync {
     required this.log,
     this.onApplied,
     this.maxBatchBytes = defaultMaxBatchBytes,
+    this.steps,
   }) : tables = List.unmodifiable(tables),
        _byName = {for (final table in tables) table.name: table} {
     for (final (index, table) in tables.indexed) {
@@ -77,6 +91,14 @@ class RowSync {
   /// several batches, in order, so each stays under what the log takes. A
   /// single change larger than this still goes, alone.
   final int maxBatchBytes;
+
+  /// How a long sync is cut into short steps, or null to stamp and apply
+  /// everything waiting in one transaction.
+  final RowSteps? steps;
+
+  /// How many outbox rows and how many pulled changes fit in a step.
+  late final _stampPace = StepPace(steps!);
+  late final _applyPace = StepPace(steps!);
 
   /// Well under the server's 4 MiB a batch, whatever the compression.
   static const defaultMaxBatchBytes = 3 * 1024 * 1024;
@@ -142,19 +164,25 @@ class RowSync {
   /// A whole round: sends local changes, applies [scopes]' new batches,
   /// and sends again what the conflict rules wrote.
   Future<void> sync(Iterable<String> scopes) => _serial(() async {
-    await _stamp();
+    await _stampAll();
     await _send();
     for (final scope in scopes) {
       await _pull(scope);
     }
     // What the conflict rules wrote, stamped by now or still waiting.
-    await _stamp();
+    await _stampAll();
     await _send();
   });
 
+  /// Ends what is running after its current step ([steps]), which then throws
+  /// [RowSyncStopped], and anything asked for later: the database is about
+  /// to close. What is left goes on the next time it opens.
+  void stop() => _stopped = true;
+  bool _stopped = false;
+
   /// Sends local changes only.
   Future<void> push() => _serial(() async {
-    await _stamp();
+    await _stampAll();
     await _send();
   });
 
@@ -256,7 +284,7 @@ class RowSync {
   /// required reference stops the delete, so a scope others depend on can't
   /// be let go of this way.
   Future<void> forget(String scope) => _serial(() async {
-    await _stamp();
+    await _stampAll();
     await _send();
     await db.transaction(() async {
       await db.customStatement(
@@ -280,6 +308,7 @@ class RowSync {
         'sync_rows',
         'sync_tombstones',
         'sync_parked',
+        'sync_incoming',
         'sync_scopes',
       ]) {
         await db.customStatement('DELETE FROM $bookkeeping WHERE scope = ?', [
@@ -375,14 +404,22 @@ class RowSync {
     return result;
   }
 
-  /// Turns the outbox into stamped batches, one per scope. Returns whether
-  /// there was anything.
-  Future<bool> _stamp() => db.transaction(() async {
-    await _dropHeld();
+  /// Turns the outbox into stamped batches, one per scope: all of it, or
+  /// its first [limit] rows after [after]. Says how many it took, the last
+  /// of them, and how many of those still wait for their owner to sync.
+  Future<({int taken, int last, int waiting})> _stamp({
+    int after = 0,
+    int? limit,
+  }) => db.transaction(() async {
+    final (count, last) = await _outboxEnd(after, limit);
+    if (count == 0) return (taken: 0, last: after, waiting: 0);
+    await _dropHeld(after, last);
     final outbox = await _select(
-      'SELECT seq, tbl, uid, op, cols, at FROM sync_outbox ORDER BY seq',
+      'SELECT seq, tbl, uid, op, cols, at FROM sync_outbox '
+      'WHERE seq > ? AND seq <= ? ORDER BY seq',
+      [after, last],
     );
-    if (outbox.isEmpty) return false;
+    if (outbox.isEmpty) return (taken: count, last: last, waiting: 0);
     var clock = await _clock();
     final pending = <(String, String), _Pending>{};
     for (final row in outbox) {
@@ -425,53 +462,12 @@ class RowSync {
     final batches = <String, List<RowChange>>{};
     final kept = <int>{};
     for (final table in tables) {
-      for (final MapEntry(key: (name, uid), value: entry) in pending.entries) {
-        if (name != table.name || entry.deleted) continue;
-        final rows = await _select(
-          'SELECT * FROM ${q(name)} WHERE ${q(table.uid)} = ?',
-          [uid],
-        );
-        if (rows.isEmpty) continue;
-        final row = rows.single.data;
-        final scope = await _scopeOf(table, uid, row);
-        if (scope == null) {
-          // Its owner isn't synced: it waits for it.
-          kept.addAll(entry.seqs);
-          continue;
-        }
-        // A row deleted here before and written again goes out whole, so
-        // it comes back on the other devices too.
-        if (await _buriedAt(name, uid) != null) {
-          await _unbury(name, uid);
-          entry.whole = true;
-        }
-        final known = await _scopeOfSynced(name, uid) != null;
-        final local = await _keptHere(table, uid);
-        final columns = [
-          for (final column in table.columns)
-            if (!local.contains(column) &&
-                (entry.whole || !known || entry.columns.contains(column)))
-              column,
-        ];
-        if (columns.isEmpty) {
-          if (!known) await _remember(name, uid, scope);
-          continue;
-        }
-        final previous = await _clocks(name, uid);
-        final fields = <String, FieldChange>{};
-        for (final column in columns) {
-          fields[column] = FieldChange(
-            await _outgoing(table, column, row[column]),
-            entry.clock,
-            previous[column],
-          );
-          await _setClock(name, uid, column, entry.clock);
-        }
-        // What was written here replaces a reference still waiting.
-        await _await(name, uid, const {}, columns);
-        if (!known) await _remember(name, uid, scope);
-        (batches[scope] ??= []).add(RowPut(name, uid, fields));
-      }
+      final entries = {
+        for (final MapEntry(key: (name, uid), value: entry) in pending.entries)
+          if (name == table.name && !entry.deleted) uid: entry,
+      };
+      if (entries.isEmpty) continue;
+      kept.addAll(await _stampPuts(table, entries, batches));
     }
     for (final table in tables.reversed) {
       for (final MapEntry(key: (name, uid), value: entry) in pending.entries) {
@@ -515,12 +511,13 @@ class RowSync {
       );
     }
     await _saveClock(clock);
-    return batches.isNotEmpty;
+    return (taken: count, last: last, waiting: kept.length);
   });
 
   /// Forgets the writes of rows that stay here ([SyncedTable.heldWhen]) and
-  /// never synced. All at once, as a novel is thousands of them.
-  Future<void> _dropHeld() async {
+  /// never synced. All at once, as a novel is thousands of them. Only the
+  /// writes after [after] up to [last], when given.
+  Future<void> _dropHeld([int after = 0, int last = 1 << 62]) async {
     for (final table in tables) {
       final held = table.heldFor('r0');
       if (held == null) continue;
@@ -529,8 +526,9 @@ class RowSync {
         'AND NOT EXISTS (SELECT 1 FROM sync_rows r '
         'WHERE r.tbl = ?1 AND r.uid = sync_outbox.uid) '
         'AND EXISTS (SELECT 1 FROM ${q(table.name)} AS r0 '
-        'WHERE r0.${q(table.uid)} = sync_outbox.uid AND ($held))',
-        [table.name],
+        'WHERE r0.${q(table.uid)} = sync_outbox.uid AND ($held)) '
+        'AND seq BETWEEN ?2 AND ?3',
+        [table.name, after + 1, last],
       );
     }
   }
@@ -538,6 +536,7 @@ class RowSync {
   /// Sends the stamped batches in order. One the log already has keeps its
   /// place.
   Future<void> _send() async {
+    if (steps != null) return _sendJoined();
     for (final row in await _select(
       'SELECT seq, id, scope, bytes FROM sync_pending ORDER BY seq',
     )) {
@@ -553,6 +552,7 @@ class RowSync {
   }
 
   Future<void> _pull(String scope) async {
+    if (steps case final steps?) return _pullInSteps(scope, steps);
     final logged = await log.after(scope, await _position(scope));
     if (logged.isEmpty) return;
     // Every batch is read before any is applied, so one this build can't
@@ -561,11 +561,18 @@ class RowSync {
     await _apply(scope, batches, logged.last.position);
   }
 
+  /// Applies [batches] in one transaction and moves [scope]'s position to
+  /// [position]. One step of a longer pull ([steps]) notes what it did
+  /// itself with [record], leaves the changes that wait for a row to the
+  /// [last] step, and tells drift's streams through [tell].
   Future<void> _apply(
     String scope,
     List<RowBatch> batches,
-    int position,
-  ) async {
+    int? position, {
+    Future<void> Function()? record,
+    bool last = true,
+    void Function(Set<String> tables)? tell,
+  }) async {
     final applied = _Applied();
     await db.transaction(() async {
       await _stamp();
@@ -583,24 +590,18 @@ class RowSync {
             ),
             RowDelete(clock: final deleted) => clock.observe(deleted),
           };
-          if (!await _applyChange(scope, change, batch.baseline, applied)) {
-            await _park(scope, change);
-          }
         }
+        await _applyChanges(scope, batch.changes, batch.baseline, applied);
       }
-      await _retryParked(applied);
+      if (last) await _retryParked(applied);
       // Rows that come for spared rows later and were stamped before this
       // clock may have been dropped where the deletion was applied.
       for (final (table, uid) in applied.remember) {
         await _rememberSpared(table, uid, clock);
       }
       await _saveClock(clock);
-      await db.customStatement(
-        'INSERT INTO sync_scopes (scope, position) VALUES (?, ?) '
-        'ON CONFLICT (scope) DO UPDATE SET '
-        'position = max(position, excluded.position)',
-        [scope, position],
-      );
+      if (position != null) await _moveTo(scope, position);
+      await record?.call();
       await db.customStatement('DELETE FROM sync_applying');
       for (final (table, uid) in applied.resend) {
         await db.customStatement(
@@ -660,10 +661,18 @@ class RowSync {
         await onApplied?.call(db, applied.changes);
       }
     });
-    if (applied.tables.isNotEmpty) {
-      db.notifyUpdates({for (final name in applied.tables) TableUpdate(name)});
-    }
+    if (applied.tables.isNotEmpty) (tell ?? _tell)(applied.tables);
   }
+
+  void _tell(Set<String> tables) =>
+      db.notifyUpdates({for (final name in tables) TableUpdate(name)});
+
+  Future<void> _moveTo(String scope, int position) => db.customStatement(
+    'INSERT INTO sync_scopes (scope, position) VALUES (?, ?) '
+    'ON CONFLICT (scope) DO UPDATE SET '
+    'position = max(position, excluded.position)',
+    [scope, position],
+  );
 
   /// Applies one change from another device, or returns false when it has
   /// to wait for a row it refers to.
@@ -794,8 +803,9 @@ class RowSync {
         case FieldMerge.trueWins:
           if (_isTrue(value) && !_isTrue(current)) changed[column] = value;
           if (!_isTrue(value) && _isTrue(current)) {
-            // The other device unset it: set it there again.
-            applied.reassert[(table.name, uid, column)] = field.clock;
+            // The other device unset it: set it there again. Of two that
+            // did, the later is the one to beat.
+            applied.sendAgain(table, uid, column, field.clock);
           }
           if (local == null || field.clock > local) {
             await _setClock(table.name, uid, column, field.clock);
@@ -813,7 +823,7 @@ class RowSync {
             if (blankThere && !blankHere) {
               // Devices that had only the blank are sent the value again.
               if (field.clock > local) {
-                applied.reassert[(table.name, uid, column)] = field.clock;
+                applied.sendAgain(table, uid, column, field.clock);
               }
               continue;
             }
@@ -826,10 +836,7 @@ class RowSync {
                 if (current != value) changed[column] = value;
                 taken.add(column);
                 await _setClock(table.name, uid, column, field.clock);
-                final beaten = applied.reassert[(table.name, uid, column)];
-                if (beaten == null || local > beaten) {
-                  applied.reassert[(table.name, uid, column)] = local;
-                }
+                applied.sendAgain(table, uid, column, local);
                 continue;
               }
             }
@@ -1384,6 +1391,9 @@ class _Applied {
   final conflicts = <(SyncedTable, RowConflict)>[];
   final tables = <String>{};
 
+  /// How many rows were deleted so far.
+  int deletions = 0;
+
   /// Rows another device deleted that stay, as they or a row that goes
   /// with them changed after it, by the time of that latest change.
   final spared = <(String, String), Hlc>{};
@@ -1400,6 +1410,14 @@ class _Applied {
   /// change it has to beat.
   final reassert = <(String, String, String), Hlc>{};
 
+  /// Notes a field to send again, to beat [clock] and any later one it was
+  /// noted for.
+  void sendAgain(SyncedTable table, String uid, String column, Hlc clock) {
+    final key = (table.name, uid, column);
+    final beaten = reassert[key];
+    if (beaten == null || clock > beaten) reassert[key] = clock;
+  }
+
   void add(
     SyncedTable table,
     String uid,
@@ -1407,6 +1425,7 @@ class _Applied {
     Map<String, FieldChange> fields,
   ) {
     tables.add(table.name);
+    if (kind == AppliedKind.deleted) deletions++;
     changes.add(
       AppliedChange(table.name, uid, kind, fields.values.first.clock.device),
     );

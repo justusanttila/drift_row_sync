@@ -347,6 +347,40 @@ void main() {
       expect(suggestion, isPositive);
     });
 
+    test('one unset on two devices comes back on both', () async {
+      final devices = [for (final name in 'abc'.split('')) await device(name)];
+      final [a, b, c] = devices;
+      final ids = await story(a);
+      await a.insert('suggestions', {
+        'message_id': ids.message,
+        'text': 'Run',
+        'is_used': 1,
+      });
+      final scope = await a.uidOf('stories', ids.story);
+      await settle(devices, [scope]);
+
+      // c unsets it first but sends it last, so a hears of the later one
+      // before the earlier.
+      for (final device in [c, b]) {
+        await device.update(
+          'suggestions',
+          (await device.rows('suggestions')).single['id']!,
+          {'is_used': 0},
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 3));
+      }
+      await b.sync.push();
+      await c.sync.push();
+      await settle([a, b, c], [scope]);
+      for (final device in devices) {
+        expect(
+          (await device.rows('suggestions')).single['is_used'],
+          1,
+          reason: device.name,
+        );
+      }
+    });
+
     test('what a conflict rule writes leaves in the same round', () async {
       Future<void> keepAsVariant(Device device, RowConflict conflict) async {
         await device.insert('messages', {
