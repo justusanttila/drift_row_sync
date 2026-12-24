@@ -803,8 +803,9 @@ class RowSync {
         case FieldMerge.trueWins:
           if (_isTrue(value) && !_isTrue(current)) changed[column] = value;
           if (!_isTrue(value) && _isTrue(current)) {
-            // The other device unset it: set it there again.
-            applied.reassert[(table.name, uid, column)] = field.clock;
+            // The other device unset it: set it there again. Of two that
+            // did, the later is the one to beat.
+            applied.sendAgain(table, uid, column, field.clock);
           }
           if (local == null || field.clock > local) {
             await _setClock(table.name, uid, column, field.clock);
@@ -822,7 +823,7 @@ class RowSync {
             if (blankThere && !blankHere) {
               // Devices that had only the blank are sent the value again.
               if (field.clock > local) {
-                applied.reassert[(table.name, uid, column)] = field.clock;
+                applied.sendAgain(table, uid, column, field.clock);
               }
               continue;
             }
@@ -835,10 +836,7 @@ class RowSync {
                 if (current != value) changed[column] = value;
                 taken.add(column);
                 await _setClock(table.name, uid, column, field.clock);
-                final beaten = applied.reassert[(table.name, uid, column)];
-                if (beaten == null || local > beaten) {
-                  applied.reassert[(table.name, uid, column)] = local;
-                }
+                applied.sendAgain(table, uid, column, local);
                 continue;
               }
             }
@@ -1411,6 +1409,14 @@ class _Applied {
   /// Fields to send again, as a value that stays, by the clock of the
   /// change it has to beat.
   final reassert = <(String, String, String), Hlc>{};
+
+  /// Notes a field to send again, to beat [clock] and any later one it was
+  /// noted for.
+  void sendAgain(SyncedTable table, String uid, String column, Hlc clock) {
+    final key = (table.name, uid, column);
+    final beaten = reassert[key];
+    if (beaten == null || clock > beaten) reassert[key] = clock;
+  }
 
   void add(
     SyncedTable table,

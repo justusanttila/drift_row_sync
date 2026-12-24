@@ -20,6 +20,10 @@ void main() {
       timeout: const Timeout.factor(4),
     );
   }
+  // Suggestions used here and unset there, which once came out different.
+  for (final seed in [152, 199, 245, 376]) {
+    test('run $seed', () => _run(seed), timeout: const Timeout.factor(4));
+  }
   // Some of the devices take what comes in steps of a change or two, with
   // messages in parts of their own, each with its suggestions.
   for (var seed = 61; seed <= 100; seed++) {
